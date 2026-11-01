@@ -71,6 +71,7 @@ extern "C" uint32_t g_guest_last_store_addr, g_guest_last_store_val;
 #include "interrupts.h"
 #include "psx_video_timing.h"
 #include "present_ring.h"
+#include "input_movie.h"
 #include "load_transition_ring.h"
 #include "gpu_sw_renderer.h"
 #include "gpu_render.h"
@@ -6622,6 +6623,14 @@ static void apply_input_override_to_sio(int override_word) {
 #endif
     psx_selfcheck_note_pad(0, w, st[0], st[1], st[2], st[3],
                            (uint8_t)injected_type);
+    {
+        PsxNetPad mp{};
+        mp.buttons = (uint16_t)w;
+        mp.lx = st[0]; mp.ly = st[1]; mp.rx = st[2]; mp.ry = st[3];
+        mp.analog = (uint8_t)injected_type;
+        mp.connected = 1;
+        input_movie_note_pad(&mp);
+    }
 }
 
 /* Local host sticks for presentation-only mods (mod_plugins.h). */
@@ -6929,6 +6938,7 @@ static void apply_pad_slot_to_sio(int s, const PsxNetPad& pad) {
     /* Solo resim self-check records exactly what was applied this boundary. */
     psx_selfcheck_note_pad(s, pad.buttons, pad.lx, pad.ly, pad.rx, pad.ry,
                            pad.analog);
+    if (s == 0) input_movie_note_pad(&pad);
 }
 
 /* Raw SDL Start face-button (ignores remaps) — pad-trace only. */
@@ -7690,6 +7700,15 @@ static void apply_input_override_port2(int override_word) {
 }
 
 static void sample_pad_into_sio(int override) {
+    /* PSX_INPUT_REPLAY owns P1 for the length of the movie. */
+    {
+        PsxNetPad mp;
+        if (input_movie_replay_pad(&mp)) {
+            psx_local_mouse_reset();
+            apply_pad_slot_to_sio(0, mp);
+            return;
+        }
+    }
     /* Selfcheck fighter mash owns P1 when enabled (headless-safe). */
     if (override < 0) {
         uint16_t mash = 0xFFFFu;
@@ -7756,6 +7775,13 @@ static void env_pad_hold_apply(void) {
 }
 
 static void sample_headless_pad_into_sio(int override) {
+    {
+        PsxNetPad mp;
+        if (input_movie_replay_pad(&mp)) {
+            apply_pad_slot_to_sio(0, mp);
+            return;
+        }
+    }
     if (override < 0) {
         uint16_t mash = 0xFFFFu;
         if (psx_selfcheck_mash_override(&mash))
@@ -9129,7 +9155,7 @@ static bool local_mouse_live(int override_word) {
     g.headless = g_headless;
     g.netplay_active = psx_netplay_active();
     g.netplay_resim = psx_netplay_is_resimulating();
-    g.selfcheck_locked = psx_selfcheck_input_locked();
+    g.selfcheck_locked = psx_selfcheck_input_locked() || input_movie_active();
     g.selfcheck_resim = psx_selfcheck_resim_active();
     g.render_pass = g_psx_render_pass_active;
     g.savestate_menu_open = savestate_menu_open;
@@ -9417,6 +9443,7 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
         /* New frame: the low-latency re-sample later this frame reuses this
          * frame's mod controller source sample (callback runs once). */
         mod_controller_source_begin_frame();
+        input_movie_begin_frame();   /* PSX_INPUT_RECORD / PSX_INPUT_REPLAY */
         if (!psx_selfcheck_replay_input()) {
             if (g_headless)
                 sample_headless_pad_into_sio(override);
@@ -9430,6 +9457,7 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
          * the arm writes SIO once, host-latched, and would not replay. */
         psx_selfcheck_finish_frame(
             (g_offline_pad_count >= 3 && !sio_get_multitap()) ? 1 : 0);
+        input_movie_end_frame();
     }
     /* Headless has no pads; PSX_RUMBLE_TRACE still logs what would be sent. */
     if (!g_headless || std::getenv("PSX_RUMBLE_TRACE")) update_controller_rumble();
@@ -9762,7 +9790,8 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
          * vsync-light box). Re-stamp the ring's input mark to measure from here.
          * Self-check record keeps pads boundary-latched (netplay tick
          * semantics) — the mid-frame re-sample would fork the resim. */
-        if (g_low_latency_input && !psx_selfcheck_input_locked()) {
+        if (g_low_latency_input && !psx_selfcheck_input_locked() &&
+            !input_movie_active()) {
             SDL_GameControllerUpdate();  /* refresh pad state after the wait */
             if (psx_local_mouse_installed()) {
                 psx_local_mouse_begin(sdl_window, local_mouse_live(override));
