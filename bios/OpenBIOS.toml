@@ -32,8 +32,24 @@ load_address = "0xBFC00000"
 entry_pc     = "0xBFC00000"
 text_size    = "0x80000"
 
+# LOCAL PATCH (2026-10-31, RidgeRacerRecomp): getTimer (B0:03, RAM 0x1DA0,
+# ROM file offset 0x1FD74) masks its argument with 0xFFFF like the retail
+# kernel and like OpenBIOS's own initTimer/enableTimerIRQ. Upstream
+# (nugget openbios/handlers/irq.c) compares the raw argument against 2, so
+# early Psy-Q VSync calling GetRCnt(0xF2000001) always reads 0 and hangs
+# (Ridge Racer SLPS-00001). Same 9-instruction footprint.
+# LOCAL PATCH 2 (2026-11-01): initTimer (B0:02, RAM 0x1DC4, ROM file offset
+# 0x1FD98) had the clock-source flag inverted: upstream sets mode bit 8
+# (special clock = hblank on timer 1) when flags bit 0 is SET, but Psy-Q's
+# RCntMdSC=0x0001 means SYSTEM clock and RCntMdSP=0 means special clock.
+# Psy-Q VSync calls SetRCnt(RCntCNT1, 0xFFFF, RCntMdNOINTR=0x2000) and then
+# counts hblanks; with the system clock it read garbage and Ridge Racer's
+# 30 fps busy-wait fell through to 60 fps in light scenes. Fix (2 words):
+# base mode 0x48 -> 0x148 at 0x1DF0, `or` -> `xor` at 0x1E00, so bit 8 is
+# set when flags bit 0 is CLEAR. Original image: bios/openbios.bin.orig
+# (sha256 fabe498f...1011c57).
 [program.image]
-sha256          = "fabe498fbf224e4721f12f31b6f5fe0659205e341dc4e5c5f91b9bd1a1011c57"
+sha256         = "83e91427a57a99effc020de0ff5e6f6f6f6be4ae8884262af71187503bc2590b"
 license         = "MIT"
 redistributable = true
 

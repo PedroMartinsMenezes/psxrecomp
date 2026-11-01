@@ -15,7 +15,7 @@ def main():
     root = Path(__file__).resolve().parents[2]
     source = args.output.resolve() / 'src'
     source.mkdir(parents=True, exist_ok=True)
-    body = '''/* BIOS SHA256: fabe498fbf224e4721f12f31b6f5fe0659205e341dc4e5c5f91b9bd1a1011c57 */
+    body = '''/* BIOS SHA256: 83e91427a57a99effc020de0ff5e6f6f6f6be4ae8884262af71187503bc2590b */
 void OpenBIOS_func_1FC03A78(CPUState* cpu);
 void OpenBIOS_func_1FC03A78(CPUState* cpu) { original_request(cpu); }
 void continuation(CPUState* cpu) { OpenBIOS_func_1FC03A78(cpu); }
