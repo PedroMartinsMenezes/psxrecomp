@@ -52,6 +52,18 @@ void input_movie_end_frame(void);
  * mid-frame input re-sample. */
 int  input_movie_active(void);
 
+/* Automated test harness, all optional (meant for headless A/B runs):
+ *   PSX_UNTHROTTLED=1      no wall-clock pacing: run as fast as the host
+ *                          can. Guest time is cycle-counted, so emulation
+ *                          results are unchanged; only wall time shrinks.
+ *   PSX_AUTOLOAD_SLOT=N    stage a load of savestate slot N at boot
+ *   PSX_REPLAY_LOG=<file>  per replayed frame: "frame fnv64(RAM) fnv64(VRAM)"
+ *   PSX_REPLAY_EXIT=1      exit(0) when the replay reaches its end frame
+ *   PSX_REPLAY_DUMP=<frame>:<file>  write the 2 MB RAM image at that frame
+ * Example: PSX_INPUT_REPLAY=lap.txt PSX_AUTOLOAD_SLOT=0 PSX_UNTHROTTLED=1
+ *          PSX_REPLAY_LOG=a.log PSX_REPLAY_EXIT=1 game.exe --headless */
+int  input_movie_unthrottled(void);
+
 #ifdef __cplusplus
 }
 #endif

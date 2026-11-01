@@ -3970,6 +3970,9 @@ extern "C" void psx_display_timing_json(char *out, int cap) {
 }
 
 static int present_should_wall_pace(void) {
+    /* Test harness (input_movie.h): PSX_UNTHROTTLED runs uncapped. */
+    if (input_movie_unthrottled())
+        return 0;
     /* The single-context temporal-blend path subdivides this same stock frame
      * interval. Do not run the outer pacer as well or guest timing doubles. */
     if (g_frame_interpolation && g_gl_active &&

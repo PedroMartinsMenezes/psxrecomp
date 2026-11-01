@@ -1,6 +1,9 @@
 /* input_movie.c — see input_movie.h. */
 #include "input_movie.h"
 #include "savestate.h"
+#include "gpu.h"
+
+extern uint8_t *g_psx_ram;   /* psx_cyc.h; 2 MB main RAM */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,6 +35,44 @@ static int s_noted = 0;          /* note_pad called this boundary          */
 static MovieRow *s_rows = NULL;
 static size_t s_nrows = 0, s_cap = 0, s_cursor = 0;
 static uint32_t s_end = 0;       /* first frame NOT covered by the movie  */
+
+/* automated test harness (headless A/B runs) */
+static int s_unthrottled = 0;    /* PSX_UNTHROTTLED: no wall-clock pacing   */
+static int s_autoload_slot = -1; /* PSX_AUTOLOAD_SLOT: load this at boot    */
+static int s_autoload_done = 0;
+static uint32_t s_boundaries = 0;/* boundaries since launch                 */
+static FILE *s_log = NULL;       /* PSX_REPLAY_LOG: per-frame state hashes  */
+static int s_exit_at_end = 0;    /* PSX_REPLAY_EXIT: exit when movie ends   */
+
+/* FNV-1a over 64-bit words (n must be a multiple of 8): ~8x faster than the
+ * byte form, plenty for frame-equality checks. */
+static uint64_t fnv64(const void *p, size_t n) {
+    const uint8_t *b = (const uint8_t *)p;
+    uint64_t h = 1469598103934665603ull;
+    for (size_t i = 0; i + 8 <= n; i += 8) {
+        uint64_t w;
+        memcpy(&w, b + i, 8);
+        h ^= w;
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+static long s_dump_frame = -1;   /* PSX_REPLAY_DUMP=<frame>:<file> */
+static char s_dump_path[1024];
+
+static void log_frame_state(void) {
+    if (s_dump_frame >= 0 && (long)s_frame == s_dump_frame && g_psx_ram) {
+        FILE *d = fopen(s_dump_path, "wb");
+        if (d) { fwrite(g_psx_ram, 1, 2u * 1024u * 1024u, d); fclose(d); }
+    }
+    if (!s_log) return;
+    const uint8_t *ram = g_psx_ram;
+    const uint16_t *vram = gpu_get_vram();
+    fprintf(s_log, "%u %016llx %016llx\n", (unsigned)s_frame,
+            ram ? (unsigned long long)fnv64(ram, 2u * 1024u * 1024u) : 0ull,
+            vram ? (unsigned long long)fnv64(vram, 1024u * 512u * 2u) : 0ull);
+}
 
 static int pad_equal(const PsxNetPad *a, const PsxNetPad *b) {
     return a->buttons == b->buttons && a->lx == b->lx && a->ly == b->ly &&
@@ -109,6 +150,23 @@ static void replay_load(void) {
 void input_movie_init(void) {
     if (s_inited) return;
     s_inited = 1;
+    {
+        const char *e;
+        if ((e = getenv("PSX_UNTHROTTLED")) && e[0] && e[0] != '0') s_unthrottled = 1;
+        if ((e = getenv("PSX_AUTOLOAD_SLOT")) && e[0]) s_autoload_slot = atoi(e);
+        if ((e = getenv("PSX_REPLAY_EXIT")) && e[0] && e[0] != '0') s_exit_at_end = 1;
+        if ((e = getenv("PSX_REPLAY_DUMP")) && e[0]) {
+            char *colon = strchr(e, ':');
+            if (colon && colon != e) {
+                s_dump_frame = atol(e);
+                snprintf(s_dump_path, sizeof s_dump_path, "%s", colon + 1);
+            }
+        }
+        if ((e = getenv("PSX_REPLAY_LOG")) && e[0]) {
+            s_log = fopen(e, "w");
+            if (s_log) fprintf(s_log, "# frame fnv64(RAM 2MB) fnv64(VRAM)\n");
+        }
+    }
     const char *rec = getenv("PSX_INPUT_RECORD");
     const char *rep = getenv("PSX_INPUT_REPLAY");
     if (rep && *rep) {
@@ -130,6 +188,10 @@ void input_movie_init(void) {
 
 void input_movie_begin_frame(void) {
     if (!s_inited) input_movie_init();
+    s_boundaries++;
+    if (s_autoload_slot >= 0 && !s_autoload_done && s_boundaries >= 60) {
+        if (savestate_request_load(s_autoload_slot)) s_autoload_done = 1;
+    }
     if (s_mode == MODE_OFF) return;
     s_noted = 0;
     PSXSavestateStatus st;
@@ -185,5 +247,17 @@ void input_movie_note_pad(const PsxNetPad *pad) {
 
 void input_movie_end_frame(void) {
     if (s_mode == MODE_OFF || !s_started) return;
+    if (s_mode == MODE_REPLAY && s_frame < s_end) log_frame_state();
     s_frame++;
+    if (s_mode == MODE_REPLAY && s_exit_at_end && s_frame >= s_end) {
+        if (s_log) { fprintf(s_log, "end %u\n", (unsigned)s_frame); fclose(s_log); s_log = NULL; }
+        printf("psxrecomp: input replay finished at frame %u, exiting\n", (unsigned)s_frame);
+        fflush(stdout);
+        exit(0);
+    }
+}
+
+int input_movie_unthrottled(void) {
+    if (!s_inited) input_movie_init();
+    return s_unthrottled;
 }
