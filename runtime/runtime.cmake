@@ -2132,10 +2132,12 @@ function(psxrecomp_add_runtime_target target)
         )
         get_property(_psxrt_ver_multi GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
         if(_psxrt_ver_multi)
-            file(GENERATE
-                OUTPUT "${CMAKE_BINARY_DIR}/psx_game_version.txt"
-                CONTENT "${PSXRT_GAME_VERSION}\n"
-            )
+            # Configure-time write: the content is config-independent, and a
+            # file(GENERATE) to one fixed path is evaluated once per
+            # configuration, which CMake 4.x rejects as "written multiple
+            # times" whenever more than one configuration is listed.
+            file(WRITE "${CMAKE_BINARY_DIR}/psx_game_version.txt"
+                "${PSXRT_GAME_VERSION}\n")
         endif()
     endif()
 
@@ -2627,9 +2629,17 @@ function(psxrecomp_add_runtime_target target)
         target_compile_options(${target} PRIVATE /GS- /guard:cf-)
         # Visual Studio project files cannot represent language-specific target
         # options on a mixed C/C++ target. Scope the experimental MSVC atomics
-        # switch to the one C source that needs it instead.
-        set_property(SOURCE ${PSXRECOMP_ROOT}/runtime/src/audio_trace.c
-            APPEND PROPERTY COMPILE_OPTIONS /experimental:c11atomics)
+        # switch to the C sources instead. Every .c source gets it: several
+        # (audio_trace, gpu_gl_renderer, guest_tty, host_overlay,
+        # host_span_ring, render_thread, starvation_ring) include
+        # <stdatomic.h>, and the switch is harmless for the rest.
+        get_target_property(_psx_msvc_srcs ${target} SOURCES)
+        foreach(_psx_msvc_src IN LISTS _psx_msvc_srcs)
+            if(_psx_msvc_src MATCHES "\\.c$")
+                set_property(SOURCE ${_psx_msvc_src} TARGET_DIRECTORY ${target}
+                    APPEND PROPERTY COMPILE_OPTIONS /experimental:c11atomics)
+            endif()
+        endforeach()
         target_link_options(${target} PRIVATE /STACK:67108864,67108864 /GUARD:NO)
         # No console window in Release MSVC builds. /ENTRY keeps main() as
         # the entry point (not WinMain) while switching to the Windows subsystem.
