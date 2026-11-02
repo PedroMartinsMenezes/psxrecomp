@@ -1325,6 +1325,7 @@ static void hold_capture_drawable(void) {
 static void letterbox_rect_aspect(int ww, int wh, int num, int den,
                                   int *x, int *y, int *w, int *h);
 static void letterbox_rect(int ww, int wh, int *x, int *y, int *w, int *h);
+static void gl_wireframe_forget(void);   /* wireframe overlay, below */
 
 /* Size of a display-band capture (temporal-blend history, hold-last) whose
  * source band is sw x sh pixels at the output scale. Normally that size. In
@@ -6712,6 +6713,7 @@ void gl_renderer_shutdown(void) {
     s_native_surface_enabled=s_native_surface_pending=0;
     gl_renderer_clear_hd_texture_cache();
     pass_resources_release();
+    gl_wireframe_forget();
     if (s_ctx) {
         for (unsigned i = 1; i < 65536u; ++i)
             if (s_bank_tex[i]) glDeleteTextures(1, &s_bank_tex[i]);
@@ -10296,6 +10298,102 @@ int gl_renderer_present_thread_json(char *out, size_t cap) {
         st.presents ? (double)st.present_ns / (double)st.presents / 1e6 : 0.0,
         st.present_max_ns / 1e6, st.queued_high);
 }
+/* ---- Wireframe overlay (gpu_wireframe_set, gpu.c) ----------------------
+ * Host-only: the published polygon edges of the frame on display, mapped
+ * from the VRAM display rect onto the present letterbox and drawn as 1-pixel
+ * GL lines, 50% transparent, over the composed game image, before the OSD
+ * and overlays. */
+static GLuint s_wf_prog = 0, s_wf_vao = 0, s_wf_vbo = 0;
+static GLint  s_wf_uColor = -1;
+static int    s_wf_failed = 0;
+static float *s_wf_verts = NULL;
+static size_t s_wf_cap = 0;
+
+static void gl_wireframe_forget(void) {
+    if (s_ctx) {
+        if (s_wf_vbo) p_glDeleteBuffers(1, &s_wf_vbo);
+        if (s_wf_vao) p_glDeleteVertexArrays(1, &s_wf_vao);
+        if (s_wf_prog) p_glDeleteProgram(s_wf_prog);
+    }
+    s_wf_prog = s_wf_vao = s_wf_vbo = 0;
+    s_wf_uColor = -1;
+    s_wf_failed = 0;
+}
+
+static void gl_draw_wireframe_overlay(int ww, int wh) {
+    const GpuWireEdge *e = NULL;
+    const uint32_t n = gpu_wireframe_edges(&e);
+    GpuDisplayInfo di;
+    int lx, ly, lw, lh;
+    if (!n || !e || s_wf_failed) return;
+    gpu_get_display_info(&di);
+    if (di.width == 0 || di.height == 0) return;
+    if (!s_wf_prog) {
+        static const char *vs =
+            "#version 330\n"
+            "layout(location = 0) in vec2 aPos;\n"
+            "void main() { gl_Position = vec4(aPos, 0.0, 1.0); }\n";
+        static const char *fs =
+            "#version 330\n"
+            "uniform vec4 uColor;\n"
+            "out vec4 oColor;\n"
+            "void main() { oColor = uColor; }\n";
+        s_wf_prog = build_program(vs, fs);
+        if (!s_wf_prog) { s_wf_failed = 1; return; }
+        s_wf_uColor = p_glGetUniformLocation(s_wf_prog, "uColor");
+        p_glGenVertexArrays(1, &s_wf_vao);
+        p_glGenBuffers(1, &s_wf_vbo);
+        p_glBindVertexArray(s_wf_vao);
+        p_glBindBuffer(PSXGL_ARRAY_BUFFER, s_wf_vbo);
+        p_glEnableVertexAttribArray(0);
+        p_glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 2 * sizeof(float), (void *)0);
+        p_glBindVertexArray(0);
+    }
+    if (s_wf_cap < (size_t)n * 4u) {
+        float *nv = (float *)realloc(s_wf_verts, (size_t)n * 4u * sizeof(float));
+        if (!nv) return;
+        s_wf_verts = nv;
+        s_wf_cap = (size_t)n * 4u;
+    }
+    {
+        /* VRAM pixel centres -> NDC inside the letterbox viewport. */
+        const float sx = 2.0f / (float)di.width, sy = 2.0f / (float)di.height;
+        const float ox = (float)di.display_x, oy = (float)di.display_y;
+        float *v = s_wf_verts;
+        for (uint32_t i = 0; i < n; i++) {
+            *v++ = ((float)e[i].x0 + 0.5f - ox) * sx - 1.0f;
+            *v++ = 1.0f - ((float)e[i].y0 + 0.5f - oy) * sy;
+            *v++ = ((float)e[i].x1 + 0.5f - ox) * sx - 1.0f;
+            *v++ = 1.0f - ((float)e[i].y1 + 0.5f - oy) * sy;
+        }
+    }
+    letterbox_rect(ww, wh, &lx, &ly, &lw, &lh);
+    p_glBindFramebuffer(PSXGL_DRAW_FRAMEBUFFER, 0);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_STENCIL_TEST);
+    glDisable(GL_DEPTH_TEST);
+    /* 50% transparent lines: src*a + dst*(1-a); the window's alpha stays. */
+    glEnable(GL_BLEND);
+    if (p_glBlendEquationSeparate)
+        p_glBlendEquationSeparate(PSXGL_FUNC_ADD, PSXGL_FUNC_ADD);
+    p_glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glViewport(lx, ly, lw, lh);
+    glLineWidth(1.0f);
+    p_glUseProgram(s_wf_prog);
+    p_glUniform4f(s_wf_uColor, 1.0f, 1.0f, 1.0f, 0.5f);
+    p_glBindVertexArray(s_wf_vao);
+    p_glBindBuffer(PSXGL_ARRAY_BUFFER, s_wf_vbo);
+    p_glBufferData(PSXGL_ARRAY_BUFFER, (GLsizeiptr)((size_t)n * 4u * sizeof(float)),
+                   s_wf_verts, PSXGL_STREAM_DRAW);
+    glDrawArrays(GL_LINES, 0, (GLsizei)(n * 2u));
+    p_glBindVertexArray(0);
+    p_glBindBuffer(PSXGL_ARRAY_BUFFER, 0);
+    p_glUseProgram(0);
+    glDisable(GL_BLEND);
+    glViewport(0, 0, ww, wh);
+}
+
 static void gl_swap_now(int generated);
 static int  fg_keep_real(void);      /* frame generation */
 static void fg_note_swap(uint64_t ns);
@@ -10340,6 +10438,7 @@ static void gl_swap_with_osd(void) {
             /* The title's HUD layer, then the in-game overlay provider
              * (host_overlay.h P2) over everything; each a no-op unless one
              * registered. */
+            gl_draw_wireframe_overlay(ww, wh);   /* host-only, gpu.c */
             psx_host_hud_draw(ww, wh);
             psx_host_overlay_draw(ww, wh);
         }

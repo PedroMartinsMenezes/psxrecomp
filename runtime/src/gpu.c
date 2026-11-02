@@ -7639,7 +7639,111 @@ static void gp0_execute_command(void) {
     }
 }
 
+/* ---- Wireframe view (gpu_wireframe_set) -----------------------------------
+ * A host-only debug view. Every polygon (GP0 0x20-0x3F) is still drawn
+ * exactly as before; its edges are only RECORDED here, in VRAM coordinates
+ * (draw offset applied), one list per drawing buffer (keyed by the draw
+ * area's top-left). When the display start moves to a buffer (GP1(05h), the
+ * game's swap), that buffer's list is published as the frame on screen and
+ * the other lists start over. The OpenGL present draws the published list
+ * as thin window-space lines over the game image (gpu_gl_renderer.c). Guest
+ * state, VRAM and timing are untouched. */
+#define WF_SLOTS 2
+#define WF_MAX_EDGES 24576
+typedef struct {
+    uint32_t key;                  /* draw area left | top << 16, or ~0 */
+    uint32_t n;
+    GpuWireEdge e[WF_MAX_EDGES];
+} WireSlot;
+static int s_wireframe = 0;
+static WireSlot s_wf[WF_SLOTS];
+static GpuWireEdge s_wf_pub[WF_MAX_EDGES];
+static volatile uint32_t s_wf_pub_n = 0;
+
+static void wf_clear_all(void) {
+    for (int i = 0; i < WF_SLOTS; i++) { s_wf[i].key = 0xFFFFFFFFu; s_wf[i].n = 0; }
+    s_wf_pub_n = 0;
+}
+
+void gpu_wireframe_set(int enabled) {
+    s_wireframe = enabled ? 1 : 0;
+    wf_clear_all();
+}
+int  gpu_wireframe_enabled(void)    { return s_wireframe; }
+
+uint32_t gpu_wireframe_edges(const GpuWireEdge** out) {
+    if (out) *out = s_wf_pub;
+    return s_wireframe ? s_wf_pub_n : 0;
+}
+
+static WireSlot* wf_slot_for(uint32_t key) {
+    for (int i = 0; i < WF_SLOTS; i++)
+        if (s_wf[i].key == key) return &s_wf[i];
+    for (int i = 0; i < WF_SLOTS; i++)
+        if (s_wf[i].key == 0xFFFFFFFFu) { s_wf[i].key = key; s_wf[i].n = 0; return &s_wf[i]; }
+    /* More buffers than slots: reuse the first. */
+    s_wf[0].key = key;
+    s_wf[0].n = 0;
+    return &s_wf[0];
+}
+
+/* The game swapped its display to (x, y): publish that buffer's edges. */
+static void wf_note_display_start(uint32_t x, uint32_t y) {
+    const uint32_t key = (x & 0xFFFFu) | (y << 16);
+    WireSlot *shown = NULL;
+    if (!s_wireframe) return;
+    for (int i = 0; i < WF_SLOTS; i++)
+        if (s_wf[i].key == key) shown = &s_wf[i];
+    if (shown) {
+        memcpy(s_wf_pub, shown->e, shown->n * sizeof shown->e[0]);
+        s_wf_pub_n = shown->n;
+    } else {
+        s_wf_pub_n = 0;
+    }
+    for (int i = 0; i < WF_SLOTS; i++)        /* the others are drawn anew */
+        if (&s_wf[i] != shown) { s_wf[i].key = 0xFFFFFFFFu; s_wf[i].n = 0; }
+    /* Single-buffered games draw where they show: start that list over. */
+    if (shown) shown->n = 0;
+}
+
+static void wf_edge(WireSlot *sl, int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
+    if (sl->n >= WF_MAX_EDGES) return;
+    sl->e[sl->n].x0 = (int16_t)(x0 + draw_offset_x);
+    sl->e[sl->n].y0 = (int16_t)(y0 + draw_offset_y);
+    sl->e[sl->n].x1 = (int16_t)(x1 + draw_offset_x);
+    sl->e[sl->n].y1 = (int16_t)(y1 + draw_offset_y);
+    sl->n++;
+}
+
+static void wf_record_polygon(uint8_t opcode) {
+    /* Word layout: cmd+color0, v0, [uv0], then per vertex [color], v, [uv]. */
+    const int quad = (opcode & 0x08) != 0;
+    const int textured = (opcode & 0x04) != 0;
+    const int shaded = (opcode & 0x10) != 0;
+    const int n = quad ? 4 : 3;
+    int32_t vx[4], vy[4];
+    int idx = 1;
+    WireSlot *sl = wf_slot_for((draw_area_left & 0xFFFFu) | (draw_area_top << 16));
+    for (int i = 0; i < n; i++) {
+        if (i > 0 && shaded) idx++;            /* this vertex's colour */
+        parse_vertex(gp0_cmd_buf[idx++], &vx[i], &vy[i]);
+        if (textured) idx++;                   /* its texcoord / CLUT / page */
+    }
+    if (quad) {                                /* GPU order: (0,1,2) + (2,1,3) */
+        wf_edge(sl, vx[0], vy[0], vx[1], vy[1]);
+        wf_edge(sl, vx[1], vy[1], vx[3], vy[3]);
+        wf_edge(sl, vx[3], vy[3], vx[2], vy[2]);
+        wf_edge(sl, vx[2], vy[2], vx[0], vy[0]);
+    } else {
+        wf_edge(sl, vx[0], vy[0], vx[1], vy[1]);
+        wf_edge(sl, vx[1], vy[1], vx[2], vy[2]);
+        wf_edge(sl, vx[2], vy[2], vx[0], vy[0]);
+    }
+}
+
 static void gp0_dispatch_command(uint8_t opcode) {
+    if (s_wireframe && opcode >= 0x20 && opcode <= 0x3F)
+        wf_record_polygon(opcode);             /* then drawn as usual */
     switch (opcode) {
         case 0x00:
         case 0x01:
@@ -8094,6 +8198,7 @@ static void gp1_display_area_start(uint32_t val) {
     display_area_x = val & 0x3FF;
     display_area_y = (val >> 10) & 0x1FF;
     ws_note_display_base(display_area_x);  /* learn the display buffer set (native-wide) */
+    wf_note_display_start(display_area_x, display_area_y);
     gpu_timeline_note(GTL_DISP_START, display_area_x, display_area_y);
 }
 

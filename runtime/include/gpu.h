@@ -109,6 +109,17 @@ typedef struct {
     int32_t offset_x, offset_y;
 } GpuDrawArea;
 void gpu_get_draw_area(GpuDrawArea* out);
+
+/* Wireframe debug view (host only): polygon edges (GP0 0x20-0x3F) are
+ * recorded per drawing buffer and the list of the buffer on display is
+ * published at each GP1(05h) swap; the OpenGL present draws it as thin lines
+ * over the game image. Polygons are still drawn normally: guest state, VRAM
+ * and timing are untouched. Host switch, not saved. */
+typedef struct { int16_t x0, y0, x1, y1; } GpuWireEdge;   /* VRAM coordinates */
+void gpu_wireframe_set(int enabled);
+int  gpu_wireframe_enabled(void);
+/* The published edges (the frame on display); count, 0 when off. */
+uint32_t gpu_wireframe_edges(const GpuWireEdge** out);
 /* Non-zero when the frame that just reached vblank used two side-by-side draw
  * areas. Presentation-only helpers use this to expand a local split-screen
  * viewport without changing the underlying framebuffer or netplay hashes. */
