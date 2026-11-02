@@ -2,6 +2,7 @@
 #include "input_movie.h"
 #include "savestate.h"
 #include "gpu.h"
+#include "host_osd.h"
 
 extern uint8_t *g_psx_ram;   /* psx_cyc.h; 2 MB main RAM */
 
@@ -21,8 +22,8 @@ static int s_inited = 0;
 static int s_mode = MODE_OFF;
 static char s_path[1024];
 
-static int s_started = 0;        /* a load has happened since launch      */
-static uint32_t s_frame = 0;     /* boundaries since that load            */
+static int s_started = 0;        /* recording, or the replay's load done   */
+static uint32_t s_frame = 0;     /* boundaries since the movie's frame 0   */
 static uint32_t s_last_gen = 0;  /* savestate generation already handled  */
 
 /* record */
@@ -30,11 +31,17 @@ static FILE *s_out = NULL;
 static int s_have_prev = 0;
 static PsxNetPad s_prev;
 static int s_noted = 0;          /* note_pad called this boundary          */
+static int s_rec_pending = 0;    /* start state requested, not yet written */
+static char s_rec_base[1024];    /* movie path without extension           */
+static long s_record_at = -1;    /* PSX_INPUT_RECORD_AT: start boundary    */
+static long s_record_stop = -1;  /*   ...and stop boundary (":stop")       */
 
 /* replay */
 static MovieRow *s_rows = NULL;
 static size_t s_nrows = 0, s_cap = 0, s_cursor = 0;
 static uint32_t s_end = 0;       /* first frame NOT covered by the movie  */
+static char s_replay_state[1100];/* <movie>.pst, when it exists           */
+static int s_replay_state_done = 0;
 
 /* automated test harness (headless A/B runs) */
 static int s_unthrottled = 0;    /* PSX_UNTHROTTLED: no wall-clock pacing   */
@@ -86,12 +93,21 @@ static void record_close(void) {
     s_out = NULL;
 }
 
-static void record_restart(int slot) {
-    if (s_out) fclose(s_out);
-    char path[1100];
+/* Stop recording; `why` goes to the OSD. */
+static void record_stop(const char *why) {
+    char msg[128];
+    if (!s_out) return;
+    record_close();
+    s_started = 0;
+    snprintf(msg, sizeof msg, "%s (%u frames)", why, (unsigned)s_frame);
+    host_osd_push(msg, 2500);
+}
+
+/* The movie's base path: a folder gets a new timestamped name, a file path
+ * loses its extension. The movie is <base>.txt, its start state <base>.pst. */
+static void record_make_base(void) {
     size_t n = strlen(s_path);
     if (n && (s_path[n - 1] == '/' || s_path[n - 1] == '\\')) {
-        /* A directory: one new timestamped file per load, never overwrite. */
         time_t t = time(NULL);
         struct tm tmv;
 #ifdef _WIN32
@@ -99,21 +115,63 @@ static void record_restart(int slot) {
 #else
         localtime_r(&t, &tmv);
 #endif
-        snprintf(path, sizeof path, "%sinput_%04d%02d%02d_%02d%02d%02d_slot%d.txt",
+        snprintf(s_rec_base, sizeof s_rec_base, "%sinput_%04d%02d%02d_%02d%02d%02d",
                  s_path, tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
-                 tmv.tm_hour, tmv.tm_min, tmv.tm_sec, slot + 1);
+                 tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
     } else {
-        snprintf(path, sizeof path, "%s", s_path);
+        char *dot, *sep;
+        snprintf(s_rec_base, sizeof s_rec_base, "%s", s_path);
+        dot = strrchr(s_rec_base, '.');
+        sep = strrchr(s_rec_base, '/');
+        if (!sep) sep = strrchr(s_rec_base, '\\');
+        if (dot && (!sep || dot > sep)) *dot = '\0';
     }
+}
+
+static void record_open(void) {
+    char path[1100];
+    snprintf(path, sizeof path, "%s.txt", s_rec_base);
     s_out = fopen(path, "w");
     s_have_prev = 0;
     if (!s_out) return;
-    fprintf(s_out,
-            "# psxrecomp input movie v1\n"
-            "# start: first VBlank after loading savestate slot %d (UI state %d)\n"
-            "# frame buttons(P1 active-low) lx ly rx ry type   -- rows on change\n",
-            slot, slot + 1);
+    {
+        const char *name = strrchr(s_rec_base, '/');
+        const char *alt = strrchr(s_rec_base, '\\');
+        if (alt > name) name = alt;
+        name = name ? name + 1 : s_rec_base;
+        fprintf(s_out,
+                "# psxrecomp input movie v2\n"
+                "# start: first VBlank after loading %s.pst (saved when recording began)\n"
+                "# frame buttons(P1 active-low) lx ly rx ry type   -- rows on change\n",
+                name);
+    }
     fflush(s_out);
+}
+
+void input_movie_toggle_record(void) {
+    char pst[1100];
+    if (!s_inited) input_movie_init();
+    if (s_mode == MODE_REPLAY) {
+        host_osd_push("Recording is off while a movie replays", 2500);
+        return;
+    }
+    if (s_mode != MODE_RECORD) {
+        host_osd_push("Recording needs PSX_INPUT_RECORD (file or folder\\)", 3000);
+        return;
+    }
+    if (s_out) { record_stop("Recording stopped"); return; }
+    if (s_rec_pending) return;                     /* start already staged */
+    record_make_base();
+    snprintf(pst, sizeof pst, "%s.pst", s_rec_base);
+    if (!savestate_request_save_file(pst)) {
+        host_osd_push("Recording failed: cannot save the start state", 3000);
+        return;
+    }
+    s_rec_pending = 1;
+}
+
+int input_movie_recording(void) {
+    return s_out != NULL || s_rec_pending;
 }
 
 static void replay_load(void) {
@@ -145,6 +203,21 @@ static void replay_load(void) {
     }
     fclose(f);
     if (!s_end && s_nrows) s_end = s_rows[s_nrows - 1].frame + 1;
+
+    /* v2 movies carry their start state beside them: <movie>.pst. */
+    {
+        char *dot, *sep;
+        FILE *st;
+        snprintf(s_replay_state, sizeof s_replay_state, "%s", s_path);
+        dot = strrchr(s_replay_state, '.');
+        sep = strrchr(s_replay_state, '/');
+        if (!sep) sep = strrchr(s_replay_state, '\\');
+        if (dot && (!sep || dot > sep)) *dot = '\0';
+        strncat(s_replay_state, ".pst", sizeof s_replay_state - strlen(s_replay_state) - 1);
+        st = fopen(s_replay_state, "rb");
+        if (st) fclose(st);
+        else s_replay_state[0] = '\0';
+    }
 }
 
 void input_movie_init(void) {
@@ -166,6 +239,11 @@ void input_movie_init(void) {
             s_log = fopen(e, "w");
             if (s_log) fprintf(s_log, "# frame fnv64(RAM 2MB) fnv64(VRAM)\n");
         }
+        if ((e = getenv("PSX_INPUT_RECORD_AT")) && e[0]) {
+            const char *colon = strchr(e, ':');
+            s_record_at = atol(e);
+            if (colon) s_record_stop = atol(colon + 1);
+        }
     }
     const char *rec = getenv("PSX_INPUT_RECORD");
     const char *rep = getenv("PSX_INPUT_REPLAY");
@@ -173,13 +251,14 @@ void input_movie_init(void) {
         snprintf(s_path, sizeof s_path, "%s", rep);
         s_mode = MODE_REPLAY;
         replay_load();
-        printf("psxrecomp: input replay %s (%u rows, %u frames)\n",
-               s_path, (unsigned)s_nrows, (unsigned)s_end);
+        printf("psxrecomp: input replay %s (%u rows, %u frames)%s%s\n",
+               s_path, (unsigned)s_nrows, (unsigned)s_end,
+               s_replay_state[0] ? ", start state " : "", s_replay_state);
     } else if (rec && *rec) {
         snprintf(s_path, sizeof s_path, "%s", rec);
         s_mode = MODE_RECORD;
         atexit(record_close);
-        printf("psxrecomp: input record %s (starts at next savestate load)\n", s_path);
+        printf("psxrecomp: input record %s (starts when the record hotkey is pressed)\n", s_path);
     }
     PSXSavestateStatus st;
     savestate_get_status(&st);
@@ -189,8 +268,24 @@ void input_movie_init(void) {
 void input_movie_begin_frame(void) {
     if (!s_inited) input_movie_init();
     s_boundaries++;
-    if (s_autoload_slot >= 0 && !s_autoload_done && s_boundaries >= 60) {
-        if (savestate_request_load(s_autoload_slot)) s_autoload_done = 1;
+    if (s_boundaries >= 60) {
+        /* A movie with its own start state loads that; otherwise the slot. */
+        if (s_mode == MODE_REPLAY && s_replay_state[0] && !s_replay_state_done) {
+            if (savestate_request_load_file(s_replay_state)) s_replay_state_done = 1;
+        } else if (s_autoload_slot >= 0 && !s_autoload_done) {
+            if (savestate_request_load(s_autoload_slot)) s_autoload_done = 1;
+        }
+    }
+    if (s_mode == MODE_RECORD && s_record_at >= 0 && (long)s_boundaries == s_record_at)
+        input_movie_toggle_record();
+    if (s_mode == MODE_RECORD && s_record_stop >= 0 && (long)s_boundaries == s_record_stop) {
+        if (s_out) record_stop("Recording stopped");
+        if (s_exit_at_end) {
+            if (s_log) { fprintf(s_log, "end %u\n", (unsigned)s_frame); fclose(s_log); s_log = NULL; }
+            printf("psxrecomp: input record stopped at boundary %ld, exiting\n", s_record_stop);
+            fflush(stdout);
+            exit(0);
+        }
     }
     if (s_mode == MODE_OFF) return;
     s_noted = 0;
@@ -198,12 +293,27 @@ void input_movie_begin_frame(void) {
     savestate_get_status(&st);
     if (st.generation == s_last_gen) return;
     s_last_gen = st.generation;
-    if (!(st.last_load && st.last_ok)) return;      /* a save, or a failed load */
     if (s_mode == MODE_RECORD) {
-        s_started = 1;
-        s_frame = 0;
-        record_restart(st.last_slot);
-    } else if (!s_started) {                         /* replay: first load only */
+        if (st.last_load) {
+            /* Another state replaced the machine: the movie no longer
+             * describes what runs. */
+            if (st.last_ok) record_stop("Recording stopped: state loaded");
+        } else if (s_rec_pending) {
+            s_rec_pending = 0;
+            if (!st.last_ok) {
+                host_osd_push("Recording failed: cannot save the start state", 3000);
+                return;
+            }
+            record_open();
+            if (!s_out) {
+                host_osd_push("Recording failed: cannot write the movie", 3000);
+                return;
+            }
+            s_started = 1;
+            s_frame = 0;
+            host_osd_push("Recording input", 2000);
+        }
+    } else if (st.last_load && st.last_ok && !s_started) {   /* replay: first load only */
         s_started = 1;
         s_frame = 0;
         s_cursor = 0;
@@ -247,7 +357,8 @@ void input_movie_note_pad(const PsxNetPad *pad) {
 
 void input_movie_end_frame(void) {
     if (s_mode == MODE_OFF || !s_started) return;
-    if (s_mode == MODE_REPLAY && s_frame < s_end) log_frame_state();
+    if ((s_mode == MODE_REPLAY && s_frame < s_end) || (s_mode == MODE_RECORD && s_out))
+        log_frame_state();
     s_frame++;
     if (s_mode == MODE_REPLAY && s_exit_at_end && s_frame >= s_end) {
         if (s_log) { fprintf(s_log, "end %u\n", (unsigned)s_frame); fclose(s_log); s_log = NULL; }

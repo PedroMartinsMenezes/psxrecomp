@@ -24,6 +24,10 @@ void psx_host_pause_pop(void);
 int  psx_host_pause_depth(void);
 const char *psx_host_pause_reason(void);
 void psx_host_pause_set_refuse_probe(PsxHostPauseRefuseFn fn);
+/* 1 while the host's active pause ([KeyMap] ActivePause) replays one kept
+ * frame over and over (main.cpp). A title's free camera or other view-only
+ * mod acts only then. Emulation thread. */
+int  psx_host_active_pause_active(void);
 
 /* ---- P2: overlay draw callback ---------------------------------------------
  * Called once per presented frame by the OpenGL backend after the game image

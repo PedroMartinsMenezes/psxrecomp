@@ -119,6 +119,10 @@ static void apply_defaults(void) {
         add_bind(HOST_KEYMAP_CAPTURE_MARK, (int)SDLK_m, (int)SDL_SCANCODE_M, KMOD_CTRL);
     if (want_default(HOST_KEYMAP_PAUSE))
         add_bind(HOST_KEYMAP_PAUSE, (int)SDLK_SPACE, (int)SDL_SCANCODE_SPACE, 0);
+    if (want_default(HOST_KEYMAP_RECORD_MOVIE))
+        add_bind(HOST_KEYMAP_RECORD_MOVIE, (int)SDLK_F1, (int)SDL_SCANCODE_F1, 0);
+    if (want_default(HOST_KEYMAP_ACTIVE_PAUSE))
+        add_bind(HOST_KEYMAP_ACTIVE_PAUSE, (int)SDLK_RETURN, (int)SDL_SCANCODE_RETURN, 0);
 }
 
 /* Parse one "Ctrl+Alt+PageUp" token into key+mods. */
@@ -181,6 +185,8 @@ static HostKeymapAction action_for_key(const char *name) {
     if (ieq(name, "OpenLauncher")) return HOST_KEYMAP_OPEN_LAUNCHER;
     if (ieq(name, "CaptureMark")) return HOST_KEYMAP_CAPTURE_MARK;
     if (ieq(name, "Pause")) return HOST_KEYMAP_PAUSE;
+    if (ieq(name, "RecordMovie")) return HOST_KEYMAP_RECORD_MOVIE;
+    if (ieq(name, "ActivePause")) return HOST_KEYMAP_ACTIVE_PAUSE;
     return HOST_KEYMAP_ACTION_COUNT;
 }
 

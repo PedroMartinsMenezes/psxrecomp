@@ -77,6 +77,17 @@ static int      s_save_defer_slot = -1;
 static double   s_save_defer_t0 = 0.0;
 static uint8_t *s_load_blob = NULL;   /* optional in-memory .pst for netplay */
 static size_t   s_load_blob_len = 0;
+/* savestate_request_save_file: s_save_pending holds SAVESTATE_FILE_SLOT and
+ * the state goes to s_save_file instead of a slot (no thumbnail, no menu). */
+#define SAVESTATE_FILE_SLOT SAVESTATE_SLOTS
+static char     s_save_file[1024];
+/* Active pause (savestate.h): one in-memory raw image, restored quietly. */
+static uint8_t *s_ap_blob = NULL;
+static size_t   s_ap_cap = 0, s_ap_len = 0;
+static uint32_t s_ap_csv = 0;          /* cycles since VBlank at capture */
+static uint32_t s_ap_display_x = 0, s_ap_display_y = 0;
+static int      s_ap_capture_pending = 0;
+static int      s_ap_restore_pending = 0;
 #if defined(PSX_HAS_RECOMP_NET)
 static uint32_t s_load_trace_generation;
 
@@ -848,6 +859,46 @@ int savestate_request_load_protocol(int slot) {
     return request_load_inner(slot);
 }
 
+int savestate_request_save_file(const char* path) {
+    if (netplay_user_blocked() || title_save_request_blocked(0, -1)) return 0;
+    if (!s_configured || !path || !path[0] || strlen(path) >= sizeof(s_save_file))
+        return 0;
+    snprintf(s_save_file, sizeof(s_save_file), "%s", path);
+    s_save_failed = 0;
+    s_last_save_pc = 0;
+    s_save_defer_slot = -1;
+    s_save_pending = SAVESTATE_FILE_SLOT;
+    s_status_polls = 0;
+    s_status_wait = "boundary";
+    g_psx_savestate_pending = 1;
+    s_status_last_load = 0;
+    s_status_last_slot = -1;
+    return 1;
+}
+
+int savestate_request_load_file(const char* path) {
+    FILE* f;
+    uint8_t* data = NULL;
+    long len = 0;
+    int ok = 0;
+    if (netplay_user_blocked() || !path || !path[0]) return 0;
+    f = fopen(path, "rb");
+    if (!f) return 0;
+    if (fseek(f, 0, SEEK_END) == 0 && (len = ftell(f)) > 0 &&
+        fseek(f, 0, SEEK_SET) == 0 && (data = (uint8_t*)malloc((size_t)len)) != NULL &&
+        fread(data, 1, (size_t)len, f) == (size_t)len)
+        ok = savestate_request_load_blob_protocol(data, (size_t)len);
+    fclose(f);
+    free(data);
+    if (ok) {
+        s_status_polls = 0;
+        s_status_wait = "boundary";
+        s_status_last_load = 1;
+        s_status_last_slot = -1;
+    }
+    return ok;
+}
+
 int savestate_request_load_blob_protocol(const void* data, size_t size) {
     uint8_t* copy;
     if (title_save_request_blocked(1, -1)) return 0;
@@ -923,8 +974,130 @@ uint32_t savestate_last_save_pc(void) {
     return s_last_save_pc;
 }
 
+/* ---- Active pause ----------------------------------------------------------
+ * Capture once at a safe block leader, then restore the same image whenever
+ * the host asks (each replayed frame). Restores are quiet: no OSD, no input
+ * segment, no mod savestate callbacks, no user-visible load generation. */
+int savestate_active_capture_request(void) {
+    if (!s_configured || psx_netplay_active()) return 0;
+    s_ap_len = 0;
+    s_ap_capture_pending = 1;
+    s_ap_restore_pending = 0;
+    g_psx_savestate_pending = 1;
+    return 1;
+}
+
+int savestate_active_captured(void) {
+    return s_ap_len > 0 && !s_ap_capture_pending;
+}
+
+void savestate_active_display(uint32_t* x, uint32_t* y) {
+    if (x) *x = s_ap_display_x;
+    if (y) *y = s_ap_display_y;
+}
+
+int savestate_active_restore_request(void) {
+    if (!savestate_active_captured()) return 0;
+    s_ap_restore_pending = 1;
+    g_psx_savestate_pending = 1;
+    return 1;
+}
+
+void savestate_active_release(void) {
+    free(s_ap_blob);
+    s_ap_blob = NULL;
+    s_ap_cap = s_ap_len = 0;
+    s_ap_capture_pending = s_ap_restore_pending = 0;
+}
+
+/* boot_state.c prints a load_timing line for every load, and the active
+ * pause restores many times a second. boot_state.c is a snapshot-capture
+ * contract file (its text is hashed into the execution identity, so editing
+ * it refuses every existing savestate): mute stderr around the call here. */
+#ifdef _WIN32
+#include <io.h>
+#include <fcntl.h>
+#define AP_DUP _dup
+#define AP_DUP2 _dup2
+#define AP_CLOSE _close
+#define AP_FILENO _fileno
+#define AP_OPEN_NULL() _open("NUL", _O_WRONLY)
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#define AP_DUP dup
+#define AP_DUP2 dup2
+#define AP_CLOSE close
+#define AP_FILENO fileno
+#define AP_OPEN_NULL() open("/dev/null", O_WRONLY)
+#endif
+
+static int active_pause_mute_stderr(void) {
+    int saved, nul;
+    fflush(stderr);
+    saved = AP_DUP(AP_FILENO(stderr));
+    if (saved < 0) return -1;
+    nul = AP_OPEN_NULL();
+    if (nul < 0) { AP_CLOSE(saved); return -1; }
+    AP_DUP2(nul, AP_FILENO(stderr));
+    AP_CLOSE(nul);
+    return saved;
+}
+
+static void active_pause_unmute_stderr(int saved) {
+    if (saved < 0) return;
+    fflush(stderr);
+    AP_DUP2(saved, AP_FILENO(stderr));
+    AP_CLOSE(saved);
+}
+
+static void active_pause_poll(CPUState* cpu, uint32_t resume_pc) {
+    const uint32_t pc = savestate_resolve_resume_pc(cpu, resume_pc);
+    if (!cpu || !psx_irq_resume_context_snapshot_safe_at(pc)) return;
+    if (s_ap_capture_pending) {
+        const int pc_matches_cpu = cpu->pc != 0u &&
+                                   (((cpu->pc ^ pc) & 0x1FFFFFFFu) == 0u);
+        CPUState snap;
+        size_t len = 0;
+        GpuDisplayInfo di;
+        if ((resume_pc == 0u && !pc_matches_cpu) || !savestate_resume_pc_ok(pc))
+            return;                                   /* retry at the next edge */
+        snap = *cpu;
+        snap.pc = pc;
+        s_ap_capture_pending = 0;
+        if (boot_state_capture_raw(&snap, s_bios_checksum, s_entry_pc,
+                                   &s_ap_blob, &s_ap_cap, &len) && len) {
+            s_ap_len = len;
+            s_ap_csv = interrupts_get_cycles_since_vblank();
+            gpu_get_display_info(&di);
+            s_ap_display_x = di.display_x;
+            s_ap_display_y = di.display_y;
+        }
+        return;
+    }
+    if (s_ap_restore_pending && s_ap_len) {
+        int muted, loaded;
+        s_ap_restore_pending = 0;
+        muted = active_pause_mute_stderr();
+        loaded = boot_state_load_buffer_quiet(s_ap_blob, s_ap_len, s_bios_checksum,
+                                              s_entry_pc, cpu);
+        active_pause_unmute_stderr(muted);
+        if (!loaded) return;
+        psx_cycles_resync_after_restore(cpu);
+        interrupts_resync_after_restore();
+        interrupts_set_cycles_since_vblank(s_ap_csv);
+        psx_frontend_on_rb_snap_loaded();
+        gpu_vblank_release_present_flush_guard();
+        gpu_vblank_clear_deferred_present();
+        g_psx_savestate_pending = s_save_pending >= 0 || s_load_pending >= 0;
+        /* Unwind to the scheduler and re-dispatch the kept PC. */
+        psx_scheduler_resume_at(cpu->pc);
+    }
+}
+
 void savestate_poll(CPUState* cpu, uint32_t resume_pc) {
-    if (s_save_pending < 0 && s_load_pending < 0) return;   /* hot path: nothing staged */
+    if (s_save_pending < 0 && s_load_pending < 0 &&
+        !s_ap_capture_pending && !s_ap_restore_pending) return;   /* hot path: nothing staged */
     extern int psx_mod_function_entry_active(void);
     ++s_status_polls;
     if (psx_mod_function_entry_active()) { s_status_wait = "mod_callback"; return; }
@@ -932,6 +1105,13 @@ void savestate_poll(CPUState* cpu, uint32_t resume_pc) {
      * Its C callback cannot be resumed by loading a block-leader PC. Keep
      * both requests pending until the title restores the canonical context. */
     if (!psx_mod_snapshot_ready()) { s_status_wait = "mod_snapshot"; return; }
+    if (s_ap_capture_pending || s_ap_restore_pending) {
+        active_pause_poll(cpu, resume_pc);
+        /* Still waiting for a safe edge: keep the edges polling. */
+        g_psx_savestate_pending = s_ap_capture_pending || s_ap_restore_pending ||
+                                  s_save_pending >= 0 || s_load_pending >= 0;
+        if (s_save_pending < 0 && s_load_pending < 0) return;
+    }
     s_status_wait = "resume_pc";
 
     if (s_save_pending >= 0) {
@@ -994,7 +1174,15 @@ void savestate_poll(CPUState* cpu, uint32_t resume_pc) {
                         "pc=0x%08X\n",
                         slot, (unsigned)pc);
             }
-            if (savestate_slot_path(slot, path, sizeof(path))) {
+            const int to_file = slot == SAVESTATE_FILE_SLOT;
+            int have_path;
+            if (to_file) {
+                snprintf(path, sizeof(path), "%s", s_save_file);
+                have_path = path[0] != '\0';
+            } else {
+                have_path = savestate_slot_path(slot, path, sizeof(path));
+            }
+            if (have_path) {
                 /* Save the exact resume PC (cpu->pc is 0 mid-block; resume_pc is
                  * the block leader the interrupt path would resume at). */
                 CPUState snap = *cpu;
@@ -1003,8 +1191,10 @@ void savestate_poll(CPUState* cpu, uint32_t resume_pc) {
                 if (ok) {
                     s_last_save_pc = pc;
                     s_save_failed = 0;
-                    (void)savestate_capture_thumb(slot);
-                    savestate_write_hd_residency(slot);
+                    if (!to_file) {
+                        (void)savestate_capture_thumb(slot);
+                        savestate_write_hd_residency(slot);
+                    }
                 } else {
                     s_last_save_pc = 0;
                     s_save_failed = 1;
@@ -1014,7 +1204,8 @@ void savestate_poll(CPUState* cpu, uint32_t resume_pc) {
                 s_status_generation++;
                 fprintf(stderr, "savestate: %s slot %d @ pc=0x%08X -> %s\n",
                         ok ? "SAVED" : "SAVE FAILED", slot, (unsigned)pc, path);
-                psx_frontend_on_savestate_notify(0, slot, ok);
+                if (!to_file)   /* the requester reports file saves itself */
+                    psx_frontend_on_savestate_notify(0, slot, ok);
             } else {
                 s_last_save_pc = 0;
                 s_save_failed = 1;

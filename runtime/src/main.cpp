@@ -6755,14 +6755,21 @@ static int capture_host_layer_pad(PsxNetPad* out, uint16_t word,
     return 1;
 }
 
+/* Active pause ([KeyMap] ActivePause, default Enter): the machine is kept in
+ * memory (savestate_active_*) and one frame is replayed from it over and over,
+ * so host-side changes (a title's free camera, HUD switches) show on a frame
+ * that holds still. The game sees released pads meanwhile. Controller below. */
+static bool g_active_pause = false;
+
 /* host_view: the port's host pad before presentation, for a title pad
  * transform (PadExtHooks.host_pad): real sticks and buttons without the
  * digital stick->D-pad fold, whatever the configured mode; type unchanged. */
 static int capture_pad_slot_view(int s, PsxNetPad* out, bool guarded,
                                  bool host_view) {
     if (!out) return 0;
-    /* An open overlay menu owns the controls: the game sees released pads. */
-    if (psx_host_ui_capture_active()) guarded = true;
+    /* An open overlay menu (or the active pause) owns the controls: the game
+     * sees released pads. */
+    if (psx_host_ui_capture_active() || g_active_pause) guarded = true;
     out->buttons = 0xFFFFu;
     out->lx = out->ly = out->rx = out->ry = 0x80u;
     out->analog = 0;
@@ -6863,7 +6870,7 @@ static int capture_pad_slot_view(int s, PsxNetPad* out, bool guarded,
 
     out->buttons = btn;
     out->lx = st[0]; out->ly = st[1]; out->rx = st[2]; out->ry = st[3];
-    if (psx_host_ui_capture_active()) {
+    if (psx_host_ui_capture_active() || g_active_pause) {
         /* Overlay open during netplay: publish "nothing pressed", which every
          * peer simulates identically. */
         out->buttons = 0xFFFFu;
@@ -8745,6 +8752,113 @@ static bool hotkey_pause_key(int key, int scancode, int mod, int repeat) {
     return true;
 }
 
+/* ---- Active pause controller (g_active_pause, declared above) -------------
+ * On: a raw snapshot is captured at the next safe edge; from then on the
+ * guest runs from it until it has swapped its display ACTIVE_PAUSE_SWAPS
+ * times, the VBlank after the last swap is presented, and the snapshot is
+ * restored quietly. Three swaps always show a frame whose display list was
+ * built after the restore, wherever in the game's loop the capture landed
+ * (swap 1 may show the list drawn before the capture, swap 2 the list built
+ * before it). The VBlanks in between hold the last presented image and are
+ * not wall-paced, so the replay loop runs as fast as the host allows. Audio
+ * is paused. Off: one last restore resumes the game from the kept frame. */
+#define ACTIVE_PAUSE_SWAPS     3
+#define ACTIVE_PAUSE_MAX_HOLDS 12   /* no swaps (load screen): restore anyway */
+static uint32_t g_ap_last_display = 0;
+static int g_ap_swaps = 0, g_ap_holds = 0;
+static bool g_ap_restore_after_present = false;
+static bool g_ap_counting = false;   /* swaps counted from the capture on */
+
+static uint32_t active_pause_display_word(void) {
+    GpuDisplayInfo di;
+    gpu_get_display_info(&di);
+    return (di.display_x & 0xFFFFu) | (di.display_y << 16);
+}
+
+static uint32_t active_pause_captured_display(void) {
+    uint32_t x = 0, y = 0;
+    savestate_active_display(&x, &y);
+    return (x & 0xFFFFu) | (y << 16);
+}
+
+extern "C" int psx_host_active_pause_active(void) { return g_active_pause ? 1 : 0; }
+
+static void active_pause_toggle(void) {
+    if (!g_active_pause) {
+        if (psx_netplay_active()) {
+            host_osd_push("Active pause is unavailable in this game mode.", 1500);
+            return;
+        }
+        if (input_movie_active() && !input_movie_recording()) {
+            host_osd_push("Active pause is off while a movie replays", 2000);
+            return;
+        }
+        if (input_movie_recording()) input_movie_toggle_record();  /* stops it */
+        if (!savestate_active_capture_request()) {
+            host_osd_push("Active pause: cannot keep the frame", 2000);
+            return;
+        }
+        g_active_pause = true;
+        g_ap_swaps = g_ap_holds = 0;
+        g_ap_restore_after_present = false;
+        g_ap_counting = false;
+        psx_sdl_audio_set_paused(sdl_audio_device, 1);
+        host_osd_push("Active pause", 1500);
+    } else {
+        g_active_pause = false;
+        g_ap_restore_after_present = false;
+        /* Resume from the kept frame, as the pause found it. */
+        if (savestate_active_captured()) savestate_active_restore_request();
+        psx_sdl_audio_set_paused(sdl_audio_device, 0);
+        present_session_reset();
+        g_audio_cycle_resync = 1;
+        /* The Enter that left the pause may be a pad binding too. */
+        savestate_input_guard_arm();
+        host_osd_push("Active pause off", 1500);
+    }
+}
+
+static bool active_pause_key(int key, int scancode, int mod, int repeat) {
+    if (repeat || !host_keymap_match_event(HOST_KEYMAP_ACTIVE_PAUSE, key, scancode, mod))
+        return false;
+    /* Enter from the plain pause: leave it for the active one. */
+    if (g_hotkey_pause_held) {
+        psx_host_pause_pop();
+        g_hotkey_pause_held = false;
+    }
+    active_pause_toggle();
+    return true;
+}
+
+/* Per VBlank, before presenting: 1 = present this VBlank, 0 = hold. */
+static int active_pause_vblank(void) {
+    if (!savestate_active_captured()) return 1;       /* capture still staged */
+    if (!g_ap_counting) {
+        /* A swap between the capture and this VBlank counts as the first. */
+        g_ap_counting = true;
+        g_ap_last_display = active_pause_captured_display();
+    }
+    const uint32_t d = active_pause_display_word();
+    if (d != g_ap_last_display) {
+        g_ap_swaps++;
+        g_ap_last_display = d;
+    }
+    if (g_ap_swaps >= ACTIVE_PAUSE_SWAPS || ++g_ap_holds >= ACTIVE_PAUSE_MAX_HOLDS) {
+        g_ap_swaps = g_ap_holds = 0;
+        g_ap_last_display = active_pause_captured_display();
+        g_ap_restore_after_present = true;
+        return 1;
+    }
+    return 0;
+}
+
+/* After the present: restore the kept frame when this VBlank closed a turn. */
+static void active_pause_after_present(void) {
+    if (!g_ap_restore_after_present) return;
+    g_ap_restore_after_present = false;
+    if (g_active_pause) savestate_active_restore_request();
+}
+
 static bool hotkey_pause_event(const SDL_Event& ev) {
     if (ev.type != SDL_KEYDOWN) return false;
 #if defined(PSX_SDL3)
@@ -8770,6 +8884,15 @@ static void host_pause_loop(void) {
             (void)psx_local_mouse_event(ev);
             if (host_pause_event(ev)) continue;
             if (g_hotkey_pause_held && hotkey_pause_event(ev)) continue;
+            if (g_hotkey_pause_held && ev.type == SDL_KEYDOWN) {
+#if defined(PSX_SDL3)
+                if (active_pause_key((int)ev.key.key, (int)ev.key.scancode,
+                                     (int)ev.key.mod, ev.key.repeat ? 1 : 0)) continue;
+#else
+                if (active_pause_key((int)ev.key.keysym.sym, (int)ev.key.keysym.scancode,
+                                     (int)ev.key.keysym.mod, ev.key.repeat ? 1 : 0)) continue;
+#endif
+            }
             if (ev.type == SDL_QUIT) {
                 psx_crash_trace_set_exit_origin("sdl_window_close");
                 shutdown_runtime();
@@ -9096,6 +9219,14 @@ static bool drain_host_events() {
 #endif
             if (hotkey_pause_key((int)key, (int)scancode, (int)mod, key_repeat))
                 continue;
+            if (active_pause_key((int)key, (int)scancode, (int)mod, key_repeat))
+                continue;
+            if (!key_repeat &&
+                host_keymap_match_event(HOST_KEYMAP_RECORD_MOVIE, (int)key,
+                                        (int)scancode, (int)mod)) {
+                input_movie_toggle_record();
+                continue;
+            }
             if (!key_repeat &&
                 host_keymap_match_event(HOST_KEYMAP_REWIND, (int)key,
                                         (int)scancode, (int)mod)) {
@@ -9803,6 +9934,14 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
         }
     } else {
         s_netplay_depth24_present_skip = 0;
+    }
+
+    /* Active pause: the VBlanks that close no replay turn hold the last image
+     * and skip wall pacing (the turn runs as fast as the host allows). */
+    if (g_active_pause && !active_pause_vblank()) {
+        netplay_hold_last_present_tick();
+        ep.skip_pace = 1;
+        return ep;
     }
 
     /* Offline wall-clock pacing before present. Skipped when driver vsync
@@ -11244,6 +11383,7 @@ static void sdl_vblank_present(void) {
     sync_guest_cadence_to_video_standard();
     NetplayVblankEpilogue ep = sdl_vblank_present_body();
     render_thread_vblank();
+    active_pause_after_present();
     /* Selfcheck span-end rewind: after present-body C++ RAII, before any
      * further guest progress. Longjmps on success — keeps every resim load
      * on the same VBlank boundary (BB fast-poll tails forked #2 vs #3). */

@@ -123,6 +123,25 @@ int savestate_request_load_protocol(int slot);
  * internally; applied by savestate_poll like a normal slot load. */
 int savestate_request_load_blob_protocol(const void* data, size_t size);
 
+/* Stage a save to / load from an arbitrary .pst path (input movies keep their
+ * starting state beside the movie). Same boundary rules as the slot calls; a
+ * file save does not touch the slot menu (no thumbnail, no OSD) and reports
+ * last_slot = -1 in the status. Returns 1 if staged. */
+int savestate_request_save_file(const char* path);
+int savestate_request_load_file(const char* path);
+
+/* Active pause (host, main.cpp): keep the machine in memory and replay one
+ * frame from it again and again. capture stages a raw in-memory snapshot at
+ * the next safe edge; restore stages a QUIET restore of it (no OSD, no load
+ * generation, no mod savestate callbacks, no input-movie segment) that
+ * longjmps to the scheduler. display reports the GP1(05h) display start the
+ * capture saw. release frees the image. Offline only. */
+int  savestate_active_capture_request(void);
+int  savestate_active_captured(void);
+void savestate_active_display(uint32_t* x, uint32_t* y);
+int  savestate_active_restore_request(void);
+void savestate_active_release(void);
+
 /* 1 while a staged save/load has not yet been consumed by savestate_poll. */
 int savestate_pending(void);
 
