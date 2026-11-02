@@ -8724,6 +8724,38 @@ static bool host_pause_event(const SDL_Event& ev) {
     return psx_host_input_sink_dispatch(&ev) != 0;
 }
 
+/* Pause hotkey ([KeyMap] Pause, default Space): one host pause reference,
+ * pushed from the normal event drain and popped from host_pause_loop. The
+ * push refuses under netplay (the refusal probe), so a peer never stalls the
+ * session. Other pause owners (overlay, debug) nest independently. */
+static bool g_hotkey_pause_held = false;
+
+static bool hotkey_pause_key(int key, int scancode, int mod, int repeat) {
+    if (repeat || !host_keymap_match_event(HOST_KEYMAP_PAUSE, key, scancode, mod))
+        return false;
+    if (g_hotkey_pause_held) {
+        psx_host_pause_pop();
+        g_hotkey_pause_held = false;
+    } else if (psx_host_pause_push("hotkey")) {
+        g_hotkey_pause_held = true;
+        host_osd_push("Paused", 1500);
+    } else {
+        host_osd_push("Pause is unavailable in this game mode.", 1500);
+    }
+    return true;
+}
+
+static bool hotkey_pause_event(const SDL_Event& ev) {
+    if (ev.type != SDL_KEYDOWN) return false;
+#if defined(PSX_SDL3)
+    return hotkey_pause_key((int)ev.key.key, (int)ev.key.scancode,
+                            (int)ev.key.mod, ev.key.repeat ? 1 : 0);
+#else
+    return hotkey_pause_key((int)ev.key.keysym.sym, (int)ev.key.keysym.scancode,
+                            (int)ev.key.keysym.mod, ev.key.repeat ? 1 : 0);
+#endif
+}
+
 static void host_pause_loop(void) {
     psx_local_mouse_begin(sdl_window, false);
     psx_local_mouse_reset();
@@ -8737,6 +8769,7 @@ static void host_pause_loop(void) {
         while (!g_headless && SDL_PollEvent(&ev)) {
             (void)psx_local_mouse_event(ev);
             if (host_pause_event(ev)) continue;
+            if (g_hotkey_pause_held && hotkey_pause_event(ev)) continue;
             if (ev.type == SDL_QUIT) {
                 psx_crash_trace_set_exit_origin("sdl_window_close");
                 shutdown_runtime();
@@ -9061,6 +9094,8 @@ static bool drain_host_events() {
                 debug_toggles_on() && debug_toggle_key((int)key, nullptr, 0))
                 continue;
 #endif
+            if (hotkey_pause_key((int)key, (int)scancode, (int)mod, key_repeat))
+                continue;
             if (!key_repeat &&
                 host_keymap_match_event(HOST_KEYMAP_REWIND, (int)key,
                                         (int)scancode, (int)mod)) {

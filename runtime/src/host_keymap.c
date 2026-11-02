@@ -117,6 +117,8 @@ static void apply_defaults(void) {
     }
     if (want_default(HOST_KEYMAP_CAPTURE_MARK))
         add_bind(HOST_KEYMAP_CAPTURE_MARK, (int)SDLK_m, (int)SDL_SCANCODE_M, KMOD_CTRL);
+    if (want_default(HOST_KEYMAP_PAUSE))
+        add_bind(HOST_KEYMAP_PAUSE, (int)SDLK_SPACE, (int)SDL_SCANCODE_SPACE, 0);
 }
 
 /* Parse one "Ctrl+Alt+PageUp" token into key+mods. */
@@ -178,6 +180,7 @@ static HostKeymapAction action_for_key(const char *name) {
     if (ieq(name, "TurboToggle")) return HOST_KEYMAP_TURBO_TOGGLE;
     if (ieq(name, "OpenLauncher")) return HOST_KEYMAP_OPEN_LAUNCHER;
     if (ieq(name, "CaptureMark")) return HOST_KEYMAP_CAPTURE_MARK;
+    if (ieq(name, "Pause")) return HOST_KEYMAP_PAUSE;
     return HOST_KEYMAP_ACTION_COUNT;
 }
 
