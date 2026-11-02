@@ -120,6 +120,11 @@ void gpu_wireframe_set(int enabled);
 int  gpu_wireframe_enabled(void);
 /* The published edges (the frame on display); count, 0 when off. */
 uint32_t gpu_wireframe_edges(const GpuWireEdge** out);
+
+/* Polygons (GP0 0x20-0x3F) drawn into the buffer now on display, split into
+ * triangles and quads, published at each GP1(05h) swap. Returns a counter of
+ * published frames (changes when a new count is available). Host stats. */
+uint32_t gpu_frame_polygons(uint32_t* tris, uint32_t* quads);
 /* Non-zero when the frame that just reached vblank used two side-by-side draw
  * areas. Presentation-only helpers use this to expand a local split-screen
  * viewport without changing the underlying framebuffer or netplay hashes. */

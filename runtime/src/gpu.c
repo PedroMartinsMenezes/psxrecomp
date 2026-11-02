@@ -7687,10 +7687,57 @@ static WireSlot* wf_slot_for(uint32_t key) {
     return &s_wf[0];
 }
 
+/* ---- Polygons per frame (gpu_frame_polygons) -------------------------------
+ * Triangles and quads (GP0 0x20-0x3F) counted per drawing buffer, keyed like
+ * the wireframe lists; the counts of the buffer put on display are published
+ * at its GP1(05h) swap. Host statistics only. */
+typedef struct { uint32_t key, tris, quads; } PolyCount;
+static PolyCount s_pc[WF_SLOTS];
+static uint32_t s_pc_pub_tris = 0, s_pc_pub_quads = 0;
+static uint32_t s_pc_pub_frames = 0;
+static int s_pc_inited = 0;
+
+static void pc_init(void) {
+    for (int i = 0; i < WF_SLOTS; i++) { s_pc[i].key = 0xFFFFFFFFu; s_pc[i].tris = s_pc[i].quads = 0; }
+    s_pc_inited = 1;
+}
+
+static void pc_count_polygon(uint8_t opcode) {
+    const uint32_t key = (draw_area_left & 0xFFFFu) | (draw_area_top << 16);
+    PolyCount *c = NULL;
+    if (!s_pc_inited) pc_init();
+    for (int i = 0; i < WF_SLOTS && !c; i++)
+        if (s_pc[i].key == key) c = &s_pc[i];
+    for (int i = 0; i < WF_SLOTS && !c; i++)
+        if (s_pc[i].key == 0xFFFFFFFFu) { c = &s_pc[i]; c->key = key; c->tris = c->quads = 0; }
+    if (!c) { c = &s_pc[0]; c->key = key; c->tris = c->quads = 0; }
+    if (opcode & 0x08) c->quads++; else c->tris++;
+}
+
+static void pc_note_display_start(uint32_t key) {
+    PolyCount *shown = NULL;
+    if (!s_pc_inited) pc_init();
+    for (int i = 0; i < WF_SLOTS; i++)
+        if (s_pc[i].key == key) shown = &s_pc[i];
+    s_pc_pub_tris = shown ? shown->tris : 0;
+    s_pc_pub_quads = shown ? shown->quads : 0;
+    s_pc_pub_frames++;
+    for (int i = 0; i < WF_SLOTS; i++)
+        if (&s_pc[i] != shown) { s_pc[i].key = 0xFFFFFFFFu; s_pc[i].tris = s_pc[i].quads = 0; }
+    if (shown) shown->tris = shown->quads = 0;   /* single-buffered: start over */
+}
+
+uint32_t gpu_frame_polygons(uint32_t* tris, uint32_t* quads) {
+    if (tris) *tris = s_pc_pub_tris;
+    if (quads) *quads = s_pc_pub_quads;
+    return s_pc_pub_frames;
+}
+
 /* The game swapped its display to (x, y): publish that buffer's edges. */
 static void wf_note_display_start(uint32_t x, uint32_t y) {
     const uint32_t key = (x & 0xFFFFu) | (y << 16);
     WireSlot *shown = NULL;
+    pc_note_display_start(key);
     if (!s_wireframe) return;
     for (int i = 0; i < WF_SLOTS; i++)
         if (s_wf[i].key == key) shown = &s_wf[i];
@@ -7742,8 +7789,10 @@ static void wf_record_polygon(uint8_t opcode) {
 }
 
 static void gp0_dispatch_command(uint8_t opcode) {
-    if (s_wireframe && opcode >= 0x20 && opcode <= 0x3F)
-        wf_record_polygon(opcode);             /* then drawn as usual */
+    if (opcode >= 0x20 && opcode <= 0x3F) {
+        pc_count_polygon(opcode);
+        if (s_wireframe) wf_record_polygon(opcode);   /* then drawn as usual */
+    }
     switch (opcode) {
         case 0x00:
         case 0x01:
