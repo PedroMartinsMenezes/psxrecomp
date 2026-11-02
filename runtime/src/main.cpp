@@ -63,6 +63,7 @@ extern "C" int g_psx_track_last_store;
 extern "C" uint32_t g_guest_last_store_addr, g_guest_last_store_val;
 #include "overlay_backend.h"
 #include "gpu.h"
+#include "dma.h"
 #include "draw_distance.h"
 #include "mod_immediate.h"
 #include "display_scanout.h"
@@ -8753,35 +8754,51 @@ static bool hotkey_pause_key(int key, int scancode, int mod, int repeat) {
 }
 
 /* ---- Active pause controller (g_active_pause, declared above) -------------
- * On: a raw snapshot is captured at the next safe edge; from then on the
- * guest runs from it until it has swapped its display ACTIVE_PAUSE_SWAPS
- * times, the VBlank after the last swap is presented, and the snapshot is
- * restored quietly. Three swaps always show a frame whose display list was
- * built after the restore, wherever in the game's loop the capture landed
- * (swap 1 may show the list drawn before the capture, swap 2 the list built
- * before it). The VBlanks in between hold the last presented image and are
- * not wall-paced, so the replay loop runs as fast as the host allows. Audio
- * is paused. Off: one last restore resumes the game from the kept frame. */
-#define ACTIVE_PAUSE_SWAPS     3
-#define ACTIVE_PAUSE_MAX_HOLDS 12   /* no swaps (load screen): restore anyway */
-static uint32_t g_ap_last_display = 0;
-static int g_ap_swaps = 0, g_ap_holds = 0;
+ * On: a raw snapshot is captured at the first safe edge after the game's next
+ * GPU display list (DMA2 linked list) has been drawn -- for a game whose loop
+ * ends in DrawOTag that is the top of its next loop turn. From then on each
+ * turn runs from the snapshot until a display list is drawn that was BUILT
+ * after the restore: the first list end after a view mark
+ * (psx_host_active_pause_mark_view, sent by a title's view mod when it builds
+ * a frame), or the first list end at all when no mod has marked during this
+ * pause. The VBlank after it presents that list's DRAW area (the display
+ * start is pointed at it -- guest state the restore puts back) and the
+ * snapshot is restored quietly. So a turn renders one frame, two at worst,
+ * and shows the frame just drawn, as ridge-racer-net's C# port does.
+ * VBlanks inside a turn hold the last image and are not wall-paced, so the
+ * loop runs as fast as the host allows and presents at up to the display
+ * rate. Audio is paused. Off: one last restore resumes from the kept frame. */
+#define ACTIVE_PAUSE_MAX_HOLDS 12   /* nothing drawn (load screen): restore anyway */
+static int g_ap_holds = 0;
 static bool g_ap_restore_after_present = false;
-static bool g_ap_counting = false;   /* swaps counted from the capture on */
+static bool g_ap_turn_started = false;   /* first VBlank of a turn seen        */
+static uint64_t g_ap_lists_at_turn = 0;  /* list ends counted when it started */
+static uint64_t g_ap_lists_at_mark = 0;  /* list ends counted at the last mark */
+static bool g_ap_marked = false;         /* a view mark in this turn           */
+static bool g_ap_mod_marks = false;      /* a view mod marks in this pause     */
 
-static uint32_t active_pause_display_word(void) {
-    GpuDisplayInfo di;
-    gpu_get_display_info(&di);
-    return (di.display_x & 0xFFFFu) | (di.display_y << 16);
-}
-
-static uint32_t active_pause_captured_display(void) {
-    uint32_t x = 0, y = 0;
-    savestate_active_display(&x, &y);
-    return (x & 0xFFFFu) | (y << 16);
+static uint64_t active_pause_lists_drawn(void) {
+    DMAGpuOtStats st;
+    dma_debug_get_gpu_ot_stats(&st);
+    return st.completes;
 }
 
 extern "C" int psx_host_active_pause_active(void) { return g_active_pause ? 1 : 0; }
+
+extern "C" void psx_host_active_pause_mark_view(void) {
+    if (!g_active_pause) return;
+    g_ap_mod_marks = true;
+    if (!g_ap_marked) {
+        g_ap_marked = true;
+        g_ap_lists_at_mark = active_pause_lists_drawn();
+    }
+}
+
+static void active_pause_turn_reset(void) {
+    g_ap_holds = 0;
+    g_ap_turn_started = false;
+    g_ap_marked = false;
+}
 
 static void active_pause_toggle(void) {
     if (!g_active_pause) {
@@ -8794,14 +8811,14 @@ static void active_pause_toggle(void) {
             return;
         }
         if (input_movie_recording()) input_movie_toggle_record();  /* stops it */
-        if (!savestate_active_capture_request()) {
+        if (!savestate_active_capture_request(1)) {
             host_osd_push("Active pause: cannot keep the frame", 2000);
             return;
         }
         g_active_pause = true;
-        g_ap_swaps = g_ap_holds = 0;
         g_ap_restore_after_present = false;
-        g_ap_counting = false;
+        g_ap_mod_marks = false;
+        active_pause_turn_reset();
         psx_sdl_audio_set_paused(sdl_audio_device, 1);
         host_osd_push("Active pause", 1500);
     } else {
@@ -8833,19 +8850,29 @@ static bool active_pause_key(int key, int scancode, int mod, int repeat) {
 /* Per VBlank, before presenting: 1 = present this VBlank, 0 = hold. */
 static int active_pause_vblank(void) {
     if (!savestate_active_captured()) return 1;       /* capture still staged */
-    if (!g_ap_counting) {
-        /* A swap between the capture and this VBlank counts as the first. */
-        g_ap_counting = true;
-        g_ap_last_display = active_pause_captured_display();
+    const uint64_t lists = active_pause_lists_drawn();
+    if (!g_ap_turn_started) {
+        /* The capture follows a list end, and a restore puts the count of
+         * the guest's lists back only in guest RAM: count from here. */
+        g_ap_turn_started = true;
+        g_ap_lists_at_turn = lists;
     }
-    const uint32_t d = active_pause_display_word();
-    if (d != g_ap_last_display) {
-        g_ap_swaps++;
-        g_ap_last_display = d;
+    bool done;
+    if (g_ap_mod_marks)
+        done = g_ap_marked && lists > g_ap_lists_at_mark;
+    else
+        done = lists > g_ap_lists_at_turn;
+    if (done) {
+        /* Show the list just drawn: point the display at its draw area. */
+        GpuDrawArea da;
+        gpu_get_draw_area(&da);
+        gpu_write_gp1(0x05000000u | (da.left & 0x3FFu) | ((da.top & 0x1FFu) << 10));
+        active_pause_turn_reset();
+        g_ap_restore_after_present = true;
+        return 1;
     }
-    if (g_ap_swaps >= ACTIVE_PAUSE_SWAPS || ++g_ap_holds >= ACTIVE_PAUSE_MAX_HOLDS) {
-        g_ap_swaps = g_ap_holds = 0;
-        g_ap_last_display = active_pause_captured_display();
+    if (++g_ap_holds >= ACTIVE_PAUSE_MAX_HOLDS) {
+        active_pause_turn_reset();
         g_ap_restore_after_present = true;
         return 1;
     }

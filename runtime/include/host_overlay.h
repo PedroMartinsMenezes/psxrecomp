@@ -28,6 +28,11 @@ void psx_host_pause_set_refuse_probe(PsxHostPauseRefuseFn fn);
  * frame over and over (main.cpp). A title's free camera or other view-only
  * mod acts only then. Emulation thread. */
 int  psx_host_active_pause_active(void);
+/* A view mod calls this when it builds a frame's view during the active pause
+ * (e.g. from a hook on the game's camera-matrix build). The pause then ends
+ * each replay turn at the first display list drawn after the mark, so the
+ * frame shown is one built with the mod's view. */
+void psx_host_active_pause_mark_view(void);
 
 /* ---- P2: overlay draw callback ---------------------------------------------
  * Called once per presented frame by the OpenGL backend after the game image

@@ -132,11 +132,12 @@ int savestate_request_load_file(const char* path);
 
 /* Active pause (host, main.cpp): keep the machine in memory and replay one
  * frame from it again and again. capture stages a raw in-memory snapshot at
- * the next safe edge; restore stages a QUIET restore of it (no OSD, no load
+ * the next safe edge (with after_gpu_list: the first safe edge after the end
+ * of the game's next GPU display list, with no list walk in flight); restore stages a QUIET restore of it (no OSD, no load
  * generation, no mod savestate callbacks, no input-movie segment) that
  * longjmps to the scheduler. display reports the GP1(05h) display start the
  * capture saw. release frees the image. Offline only. */
-int  savestate_active_capture_request(void);
+int  savestate_active_capture_request(int after_gpu_list);
 int  savestate_active_captured(void);
 void savestate_active_display(uint32_t* x, uint32_t* y);
 int  savestate_active_restore_request(void);

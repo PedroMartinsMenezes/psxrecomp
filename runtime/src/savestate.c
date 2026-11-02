@@ -11,6 +11,7 @@
 #include "mod_snapshot.h"
 #include "boot_state.h"
 #include "cdrom.h"
+#include "dma.h"
 #include "gpu.h"
 #include "gpu_hd_textures.h"
 #include "interrupts.h"
@@ -88,6 +89,15 @@ static uint32_t s_ap_csv = 0;          /* cycles since VBlank at capture */
 static uint32_t s_ap_display_x = 0, s_ap_display_y = 0;
 static int      s_ap_capture_pending = 0;
 static int      s_ap_restore_pending = 0;
+static int      s_ap_after_list = 0;       /* capture only after a list end */
+static uint64_t s_ap_list_base = 0;        /* list ends counted at the request */
+
+static uint64_t active_pause_gpu_lists(int* in_walk) {
+    DMAGpuOtStats st;
+    dma_debug_get_gpu_ot_stats(&st);
+    if (in_walk) *in_walk = st.active ? 1 : 0;
+    return st.completes;
+}
 #if defined(PSX_HAS_RECOMP_NET)
 static uint32_t s_load_trace_generation;
 
@@ -978,8 +988,10 @@ uint32_t savestate_last_save_pc(void) {
  * Capture once at a safe block leader, then restore the same image whenever
  * the host asks (each replayed frame). Restores are quiet: no OSD, no input
  * segment, no mod savestate callbacks, no user-visible load generation. */
-int savestate_active_capture_request(void) {
+int savestate_active_capture_request(int after_gpu_list) {
     if (!s_configured || psx_netplay_active()) return 0;
+    s_ap_after_list = after_gpu_list ? 1 : 0;
+    s_ap_list_base = active_pause_gpu_lists(NULL);
     s_ap_len = 0;
     s_ap_capture_pending = 1;
     s_ap_restore_pending = 0;
@@ -1062,6 +1074,13 @@ static void active_pause_poll(CPUState* cpu, uint32_t resume_pc) {
         GpuDisplayInfo di;
         if ((resume_pc == 0u && !pc_matches_cpu) || !savestate_resume_pc_ok(pc))
             return;                                   /* retry at the next edge */
+        if (s_ap_after_list) {
+            /* Wait for the end of the game's next display list, and never
+             * keep a frame with a list walk in flight. */
+            int in_walk = 0;
+            if (active_pause_gpu_lists(&in_walk) == s_ap_list_base || in_walk)
+                return;
+        }
         snap = *cpu;
         snap.pc = pc;
         s_ap_capture_pending = 0;
