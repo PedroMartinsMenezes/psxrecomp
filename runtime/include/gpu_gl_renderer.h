@@ -332,6 +332,12 @@ void gl_renderer_set_wide_fast(int on);
  * gr_set_depth_triangle (no extra command per triangle otherwise). Any thread. */
 int  gl_renderer_pgxp_render_wanted(void);
 void gl_renderer_set_pgxp_depth(int on);
+/* Depth view (host-only debug): the PGXP depth buffer of the display rect is
+ * drawn in grey over the presented image (near white, far dark, cleared
+ * black). Needs gl_renderer_set_pgxp_depth(1) and PGXP geometry to show
+ * anything but the clear value. OpenGL only. */
+void gl_renderer_set_depth_view(int on);
+int  gl_renderer_get_depth_view(void);
 /* [video] texture_lod / anisotropic_filtering: mip-level emulation (box
  * average of the screen footprint, clamped to the primitive's UV bounds) for
  * minified world textures, with up to `aniso` taps along the footprint's

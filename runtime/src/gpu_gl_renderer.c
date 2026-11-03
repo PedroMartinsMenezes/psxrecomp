@@ -1326,6 +1326,7 @@ static void letterbox_rect_aspect(int ww, int wh, int num, int den,
                                   int *x, int *y, int *w, int *h);
 static void letterbox_rect(int ww, int wh, int *x, int *y, int *w, int *h);
 static void gl_wireframe_forget(void);   /* wireframe overlay, below */
+static void gl_depth_view_forget(void);  /* depth view, below */
 
 /* Size of a display-band capture (temporal-blend history, hold-last) whose
  * source band is sw x sh pixels at the output scale. Normally that size. In
@@ -6714,6 +6715,7 @@ void gl_renderer_shutdown(void) {
     gl_renderer_clear_hd_texture_cache();
     pass_resources_release();
     gl_wireframe_forget();
+    gl_depth_view_forget();
     if (s_ctx) {
         for (unsigned i = 1; i < 65536u; ++i)
             if (s_bank_tex[i]) glDeleteTextures(1, &s_bank_tex[i]);
@@ -10298,6 +10300,129 @@ int gl_renderer_present_thread_json(char *out, size_t cap) {
         st.presents ? (double)st.present_ns / (double)st.presents / 1e6 : 0.0,
         st.present_max_ns / 1e6, st.queued_high);
 }
+/* ---- Depth view (gl_renderer_set_depth_view) ------------------------------
+ * Host-only debug view of the PGXP depth buffer (gl_renderer_set_pgxp_depth):
+ * the depth of the display rect is blitted from the surface it was drawn in
+ * (s_hr_fbo, or the high-resolution window tile) into a depth texture and
+ * drawn over the presented image in grey. Window depth d = 1 - 256/(SZ+256)
+ * (the 3D vertex shader's zn), so SZ = 256/(1-d) - 256 is recovered and shown
+ * on a log scale: near white, far dark, never-drawn (cleared) black. Pixels
+ * no PGXP 3D triangle wrote keep the clear value. OpenGL only. */
+static int    s_dv_on = 0;
+static GLuint s_dv_prog = 0, s_dv_vao = 0, s_dv_tex = 0, s_dv_fbo = 0;
+static GLint  s_dv_uDepth = -1;
+static int    s_dv_w = 0, s_dv_h = 0, s_dv_failed = 0;
+#define PSXGL_DEPTH_STENCIL_FMT   0x84F9
+#define PSXGL_UNSIGNED_INT_24_8   0x84FA
+#define PSXGL_DEPTH_BUFFER_BIT    0x00000100
+
+void gl_renderer_set_depth_view(int on) { s_dv_on = on ? 1 : 0; }
+int  gl_renderer_get_depth_view(void)   { return s_dv_on; }
+
+static void gl_depth_view_forget(void) {
+    if (s_ctx) {
+        if (s_dv_fbo) p_glDeleteFramebuffers(1, &s_dv_fbo);
+        if (s_dv_tex) glDeleteTextures(1, &s_dv_tex);
+        if (s_dv_vao) p_glDeleteVertexArrays(1, &s_dv_vao);
+        if (s_dv_prog) p_glDeleteProgram(s_dv_prog);
+    }
+    s_dv_prog = s_dv_vao = s_dv_tex = s_dv_fbo = 0;
+    s_dv_uDepth = -1;
+    s_dv_w = s_dv_h = 0;
+    s_dv_failed = 0;
+}
+
+static void gl_draw_depth_view(int ww, int wh) {
+    GpuDisplayInfo di;
+    GLuint src = s_hr_fbo;
+    int S = s_hr_scale, sx, sy, W, H, lx, ly, lw, lh;
+    static int env_read = 0;
+    if (!env_read) {                       /* PSX_DEPTH_VIEW=1: start shown (tests) */
+        const char *e = getenv("PSX_DEPTH_VIEW");
+        env_read = 1;
+        if (e && e[0] && e[0] != '0') s_dv_on = 1;
+    }
+    if (!s_dv_on || s_dv_failed || !s_hr_fbo) return;
+    gpu_get_display_info(&di);
+    if (di.width == 0 || di.height == 0) return;
+    if (hiw_on()) {
+        const HiwTile *t = hiw_tile_holding((int)di.display_x,
+                                            (int)(di.display_x + di.width));
+        if (t) { src = t->fbo; S = s_out_scale; sx = ((int)di.display_x - t->x0) * S; }
+        else sx = (int)di.display_x * S;
+    } else {
+        sx = (int)di.display_x * S;
+    }
+    sy = (int)di.display_y * S;
+    W = (int)di.width * S;
+    H = (int)di.height * S;
+    if (!s_dv_prog) {
+        static const char *vs =
+            "#version 330\n"
+            "out vec2 v_uv;\n"
+            "void main() {\n"
+            "  vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));\n"
+            "  v_uv = p; gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0); }\n";
+        static const char *fs =
+            "#version 330\n"
+            "uniform sampler2D uDepth;\n"
+            "in vec2 v_uv; out vec4 oColor;\n"
+            "void main() {\n"
+            "  float d = texture(uDepth, vec2(v_uv.x, 1.0 - v_uv.y)).r;\n"
+            "  if (d >= 0.999999) { oColor = vec4(0.0, 0.0, 0.0, 1.0); return; }\n"
+            "  float sz = 256.0 / max(1.0 - d, 1e-7) - 256.0;\n"
+            "  float g = 1.0 - clamp(log2(1.0 + max(sz, 0.0)) / 16.0, 0.0, 1.0);\n"
+            "  oColor = vec4(g, g, g, 1.0); }\n";
+        s_dv_prog = build_program(vs, fs);
+        if (!s_dv_prog) { s_dv_failed = 1; return; }
+        s_dv_uDepth = p_glGetUniformLocation(s_dv_prog, "uDepth");
+        p_glGenVertexArrays(1, &s_dv_vao);
+    }
+    if (!s_dv_tex || s_dv_w != W || s_dv_h != H) {
+        if (s_dv_fbo) { p_glDeleteFramebuffers(1, &s_dv_fbo); s_dv_fbo = 0; }
+        if (s_dv_tex) { glDeleteTextures(1, &s_dv_tex); s_dv_tex = 0; }
+        s_dv_tex = make_tex(PSXGL_DEPTH24_STENCIL8, W, H, PSXGL_DEPTH_STENCIL_FMT,
+                            PSXGL_UNSIGNED_INT_24_8);
+        p_glGenFramebuffers(1, &s_dv_fbo);
+        p_glBindFramebuffer(PSXGL_FRAMEBUFFER, s_dv_fbo);
+        p_glFramebufferTexture2D(PSXGL_FRAMEBUFFER, PSXGL_DEPTH_STENCIL_ATTACHMENT,
+                                 GL_TEXTURE_2D, s_dv_tex, 0);
+        glDrawBuffer(GL_NONE);
+        glReadBuffer(GL_NONE);
+        if (p_glCheckFramebufferStatus(PSXGL_FRAMEBUFFER) != PSXGL_FRAMEBUFFER_COMPLETE) {
+            p_glBindFramebuffer(PSXGL_FRAMEBUFFER, 0);
+            s_dv_failed = 1;
+            return;
+        }
+        p_glBindFramebuffer(PSXGL_FRAMEBUFFER, 0);
+        s_dv_w = W; s_dv_h = H;
+    }
+    glDisable(GL_SCISSOR_TEST);
+    p_glBindFramebuffer(PSXGL_READ_FRAMEBUFFER, src);
+    p_glBindFramebuffer(PSXGL_DRAW_FRAMEBUFFER, s_dv_fbo);
+    p_glBlitFramebuffer(sx, sy, sx + W, sy + H, 0, 0, W, H,
+                        PSXGL_DEPTH_BUFFER_BIT, GL_NEAREST);
+    p_glBindFramebuffer(PSXGL_READ_FRAMEBUFFER, 0);
+    p_glBindFramebuffer(PSXGL_DRAW_FRAMEBUFFER, 0);
+
+    letterbox_rect(ww, wh, &lx, &ly, &lw, &lh);
+    glDisable(GL_STENCIL_TEST);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_BLEND);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glViewport(lx, ly, lw, lh);
+    p_glUseProgram(s_dv_prog);
+    p_glActiveTexture(PSXGL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, s_dv_tex);
+    p_glUniform1i(s_dv_uDepth, 0);
+    p_glBindVertexArray(s_dv_vao);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    p_glBindVertexArray(0);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    p_glUseProgram(0);
+    glViewport(0, 0, ww, wh);
+}
+
 /* ---- Wireframe overlay (gpu_wireframe_set, gpu.c) ----------------------
  * Host-only: the published polygon edges of the frame on display, mapped
  * from the VRAM display rect onto the present letterbox and drawn as 1-pixel
@@ -10438,7 +10563,8 @@ static void gl_swap_with_osd(void) {
             /* The title's HUD layer, then the in-game overlay provider
              * (host_overlay.h P2) over everything; each a no-op unless one
              * registered. */
-            gl_draw_wireframe_overlay(ww, wh);   /* host-only, gpu.c */
+            gl_draw_depth_view(ww, wh);          /* host-only debug views */
+            gl_draw_wireframe_overlay(ww, wh);
             psx_host_hud_draw(ww, wh);
             psx_host_overlay_draw(ww, wh);
         }
