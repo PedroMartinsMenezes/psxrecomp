@@ -10306,7 +10306,9 @@ int gl_renderer_present_thread_json(char *out, size_t cap) {
  * (s_hr_fbo, or the high-resolution window tile) into a depth texture and
  * drawn over the presented image in grey. Window depth d = 1 - 256/(SZ+256)
  * (the 3D vertex shader's zn), so SZ = 256/(1-d) - 256 is recovered and shown
- * on a log scale: near white, far dark, never-drawn (cleared) black. Pixels
+ * on a log scale from SZ 1024 (white) to 65535 (grey 24/255), through a
+ * square root for contrast near the camera; never-drawn (cleared) pixels
+ * are black. Pixels
  * no PGXP 3D triangle wrote keep the clear value. OpenGL only. */
 static int    s_dv_on = 0;
 static GLuint s_dv_prog = 0, s_dv_vao = 0, s_dv_tex = 0, s_dv_fbo = 0;
@@ -10371,7 +10373,12 @@ static void gl_draw_depth_view(int ww, int wh) {
             "  float d = texture(uDepth, vec2(v_uv.x, 1.0 - v_uv.y)).r;\n"
             "  if (d >= 0.999999) { oColor = vec4(0.0, 0.0, 0.0, 1.0); return; }\n"
             "  float sz = 256.0 / max(1.0 - d, 1e-7) - 256.0;\n"
-            "  float g = 1.0 - clamp(log2(1.0 + max(sz, 0.0)) / 16.0, 0.0, 1.0);\n"
+            "  /* log2(SZ) from 1024 (the near cut: nothing nearer is written) to\n"
+            "     65535 (the GTE limit), through a square root that spreads the\n"
+            "     near range (contrast close to the camera), onto grey 1.0 .. 24/255\n"
+            "     (at the far end, never black). */\n"
+            "  float t = clamp((log2(max(sz, 1.0)) - 10.0) / 6.0, 0.0, 1.0);\n"
+            "  float g = 1.0 - (1.0 - 24.0 / 255.0) * sqrt(t);\n"
             "  oColor = vec4(g, g, g, 1.0); }\n";
         s_dv_prog = build_program(vs, fs);
         if (!s_dv_prog) { s_dv_failed = 1; return; }

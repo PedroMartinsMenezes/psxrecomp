@@ -5849,6 +5849,22 @@ static void handle_pgxp(int id, const char *json)
         if (*p == '-' || (*p >= '0' && *p <= '9') || *p == '.')
             pgxp_set_tolerance((float)strtod(p, NULL));
     }
+    /* Renderer depth knobs, for the same A/B on one held frame (e.g. in the
+     * host's active pause): "depth_buffer":0|1, "depth_threshold":SZ (0 = no
+     * mid-frame clear on SZ jumps), "depth_view":0|1 (grey depth overlay). */
+    int db = json_get_int(json, "depth_buffer", -1);
+    if (db >= 0)
+        gl_renderer_set_pgxp_depth(db != 0);
+    const char *dt = strstr(json, "\"depth_threshold\"");
+    if (dt) {
+        dt += 17;
+        while (*dt == ' ' || *dt == ':' || *dt == '"') dt++;
+        if (*dt == '-' || (*dt >= '0' && *dt <= '9') || *dt == '.')
+            gl_renderer_set_pgxp_depth_threshold((float)strtod(dt, NULL));
+    }
+    int dv = json_get_int(json, "depth_view", -1);
+    if (dv >= 0)
+        gl_renderer_set_depth_view(dv != 0);
     /* Renderer side (G1.14): depth-buffer state and cumulative counts of
      * depth-tested triangles, depth clears and seam-expanded triangles. */
     uint64_t depth_tris = 0, depth_clears = 0, seam_tris = 0;
