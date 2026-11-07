@@ -5029,6 +5029,46 @@ uint32_t gpu_texture_correction_hits(void) {
  * is the G1.1 crack the tri_mixed counter measures. The integer delta folds
  * in draw offsets and any widescreen adjustment already applied by the
  * caller. */
+/* ---- Triangle appearance (gpu_tri_appearance) ----------------------------
+ * For each triangle handed to the PGXP ring (pgxp_tri_ring), the packet's
+ * vertex colours, texcoords, CLUT and texture page, under the same sequence
+ * number. Kept here rather than in PGXPTriRecord: pgxp.h is part of the
+ * execution identity, and growing it would refuse every savestate. */
+#define TRI_APP_CAP 65536u
+static GpuTriAppearance s_tri_app[TRI_APP_CAP];
+
+/* Packet layout c0 v0 [uv0] {[c] v [uv]}...: a vertex's colour is the word
+ * before it when shaded (the command word for vertex 0), its texcoord the
+ * word after it; the CLUT rides in uv0's high half, the texture page in
+ * uv1's. idx[] are the packet word indices of the three positions. */
+static void tri_appearance_note(const int idx[3]) {
+    const PGXPTriRecord *ring;
+    uint32_t cap;
+    const uint64_t seq = pgxp_tri_ring(&ring, &cap);   /* the next record's */
+    GpuTriAppearance *a = &s_tri_app[seq % TRI_APP_CAP];
+    const uint32_t op = gp0_cmd_buf[0] >> 24;
+    const int textured = (op & 0x04) != 0, shaded = (op & 0x10) != 0;
+    memset(a, 0, sizeof *a);
+    a->seq = seq;
+    a->op = (uint8_t)op;
+    for (int i = 0; i < 3; i++) {
+        a->color[i] = (shaded && idx[i] > 1 ? gp0_cmd_buf[idx[i] - 1]
+                                            : gp0_cmd_buf[0]) & 0xFFFFFFu;
+        if (textured) a->uv[i] = (uint16_t)(gp0_cmd_buf[idx[i] + 1] & 0xFFFFu);
+    }
+    if (textured) {
+        a->clut = (uint16_t)(gp0_cmd_buf[2] >> 16);
+        a->tpage = (uint16_t)(gp0_cmd_buf[shaded ? 5 : 4] >> 16);
+    }
+}
+
+int gpu_tri_appearance(uint64_t seq, GpuTriAppearance *out) {
+    const GpuTriAppearance *a = &s_tri_app[seq % TRI_APP_CAP];
+    if (a->seq != seq || !out) return 0;
+    *out = *a;
+    return 1;
+}
+
 static void prepare_precise_triangle(int i0, int i1, int i2,
                                      const int32_t vx[3], const int32_t vy[3]) {
     if (gr_backend() == GR_BACKEND_OPENGL) {
@@ -5130,6 +5170,7 @@ static void prepare_precise_triangle(int i0, int i1, int i2,
         rec.z[i] = sz; /* receipt retains the hardware SZ, not the visual depth */
     }
     if (geometry) {
+        tri_appearance_note(idx);        /* host tools: colour / texture */
         pgxp_note_triangle(n_precise);   /* G1.1 crack exposure: mixed share */
         rec.frame = (uint32_t)s_frame_count;
         rec.src_addr = gp0_cmd_source_addr;

@@ -125,6 +125,20 @@ uint32_t gpu_wireframe_edges(const GpuWireEdge** out);
  * triangles and quads, published at each GP1(05h) swap. Returns a counter of
  * published frames (changes when a new count is available). Host stats. */
 uint32_t gpu_frame_polygons(uint32_t* tris, uint32_t* quads);
+
+/* Appearance of a triangle in the PGXP ring (pgxp_tri_ring), by its sequence
+ * number: the GP0 packet's vertex colours, texcoords, CLUT and texture page.
+ * Returns 0 when that triangle has left the ring (it holds the last 65536).
+ * Host tools only (mesh export). */
+typedef struct {
+    uint64_t seq;
+    uint8_t  op;            /* GP0 opcode                                   */
+    uint32_t color[3];      /* vertex colour 0xBBGGRR (flat: all the same)  */
+    uint16_t uv[3];         /* texcoord u | v << 8 (textured opcodes)       */
+    uint16_t clut;          /* CLUT word (textured)                         */
+    uint16_t tpage;         /* texture page word (textured)                 */
+} GpuTriAppearance;
+int gpu_tri_appearance(uint64_t seq, GpuTriAppearance* out);
 /* Non-zero when the frame that just reached vblank used two side-by-side draw
  * areas. Presentation-only helpers use this to expand a local split-screen
  * viewport without changing the underlying framebuffer or netplay hashes. */
