@@ -8,6 +8,7 @@
 #define PSX_HOST_OVERLAY_H
 
 #include <stddef.h>
+#include <stdint.h>
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -33,6 +34,10 @@ int  psx_host_active_pause_active(void);
  * each replay turn at the first display list drawn after the mark, so the
  * frame shown is one built with the mod's view. */
 void psx_host_active_pause_mark_view(void);
+/* Replay turns of the active pause so far (bumps at each restore of the
+ * kept frame). A view mod can tell the first view build of a turn -- the
+ * one whose display list the turn shows -- by a change of this counter. */
+uint32_t psx_host_active_pause_turn(void);
 
 /* ---- P2: overlay draw callback ---------------------------------------------
  * Called once per presented frame by the OpenGL backend after the game image

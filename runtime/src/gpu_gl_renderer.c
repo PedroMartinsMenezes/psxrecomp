@@ -4495,8 +4495,12 @@ static void pgxp_tri_log_tri(char kind, int dmode, int semi, const float *v, int
  * the depth buffer: there SZ quantisation and R4's near subdivision make a
  * road decal's depth disagree with its road by more than any sane tolerance
  * (the lane dash cut off at the bottom of the screen), and painter order is
- * what the game was built for. PSX_PGXP_DEPTH_NEAR tunes it (0 = off). */
+ * what the game was built for. PSX_PGXP_DEPTH_NEAR tunes it (0 = off).
+ * While the depth view is shown (gl_renderer_set_depth_view) the cut is off:
+ * the grey overlay covers the whole image, so the decals it protects are not
+ * seen, and the view then shows the track between the camera and the car. */
 static float s_pgxp_depth_near = -1.0f;
+static int s_dv_on;   /* depth view shown; defined with the view below */
 static int pgxp_tri_depth_mode(int semi) {
     if (!(s_pgxp_depth && semi < 0 && pgxp_tri_is_3d())) return 0;
     if (s_pgxp_depth_near < 0.0f) {
@@ -4504,7 +4508,7 @@ static int pgxp_tri_depth_mode(int semi) {
         s_pgxp_depth_near = e && *e ? (float)atof(e) : 1024.0f;
     }
     const float zmin = fminf(s_pz[0], fminf(s_pz[1], s_pz[2]));
-    return zmin >= s_pgxp_depth_near ? 1 : 0;
+    return (s_dv_on || zmin >= s_pgxp_depth_near) ? 1 : 0;
 }
 /* Per-vertex code the shaders decode: SZ (0 = none) plus 65536 when the
  * vertex's Gouraud colour interpolates perspective-correct. */
@@ -10306,7 +10310,7 @@ int gl_renderer_present_thread_json(char *out, size_t cap) {
  * (s_hr_fbo, or the high-resolution window tile) into a depth texture and
  * drawn over the presented image in grey. Window depth d = 1 - 256/(SZ+256)
  * (the 3D vertex shader's zn), so SZ = 256/(1-d) - 256 is recovered and shown
- * on a log scale from SZ 1024 (white) to 65535 (grey 24/255), through a
+ * on a log scale from SZ 512 (white) to 65535 (grey 24/255), through a
  * square root for contrast near the camera; never-drawn (cleared) pixels
  * are black. Pixels
  * no PGXP 3D triangle wrote keep the clear value. OpenGL only. */
@@ -10373,11 +10377,12 @@ static void gl_draw_depth_view(int ww, int wh) {
             "  float d = texture(uDepth, vec2(v_uv.x, 1.0 - v_uv.y)).r;\n"
             "  if (d >= 0.999999) { oColor = vec4(0.0, 0.0, 0.0, 1.0); return; }\n"
             "  float sz = 256.0 / max(1.0 - d, 1e-7) - 256.0;\n"
-            "  /* log2(SZ) from 1024 (the near cut: nothing nearer is written) to\n"
+            "  /* log2(SZ) from 512 (the track under the camera, written while the\n"
+            "     view is on: the near cut is off then) to\n"
             "     65535 (the GTE limit), through a square root that spreads the\n"
             "     near range (contrast close to the camera), onto grey 1.0 .. 24/255\n"
             "     (at the far end, never black). */\n"
-            "  float t = clamp((log2(max(sz, 1.0)) - 10.0) / 6.0, 0.0, 1.0);\n"
+            "  float t = clamp((log2(max(sz, 1.0)) - 9.0) / 7.0, 0.0, 1.0);\n"
             "  float g = 1.0 - (1.0 - 24.0 / 255.0) * sqrt(t);\n"
             "  oColor = vec4(g, g, g, 1.0); }\n";
         s_dv_prog = build_program(vs, fs);

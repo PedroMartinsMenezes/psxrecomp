@@ -8776,6 +8776,7 @@ static uint64_t g_ap_lists_at_turn = 0;  /* list ends counted when it started */
 static uint64_t g_ap_lists_at_mark = 0;  /* list ends counted at the last mark */
 static bool g_ap_marked = false;         /* a view mark in this turn           */
 static bool g_ap_mod_marks = false;      /* a view mod marks in this pause     */
+static uint32_t g_ap_turn = 0;           /* replay turns started (restores)    */
 
 static uint64_t active_pause_lists_drawn(void) {
     DMAGpuOtStats st;
@@ -8883,8 +8884,10 @@ static int active_pause_vblank(void) {
 static void active_pause_after_present(void) {
     if (!g_ap_restore_after_present) return;
     g_ap_restore_after_present = false;
-    if (g_active_pause) savestate_active_restore_request();
+    if (g_active_pause && savestate_active_restore_request()) g_ap_turn++;
 }
+
+extern "C" uint32_t psx_host_active_pause_turn(void) { return g_ap_turn; }
 
 static bool hotkey_pause_event(const SDL_Event& ev) {
     if (ev.type != SDL_KEYDOWN) return false;
@@ -8950,11 +8953,24 @@ static void host_pause_loop(void) {
     savestate_input_guard_arm();
 }
 
+/* Keys held through host_key, OR'd into SDL_GetKeyboardState by the
+ * psx_sdl.h shim (psx_debug_injected_keys), so scripted runs also reach the
+ * plugins that poll the keyboard state. */
+static unsigned char s_injected_keys[SDL_SCANCODE_COUNT];
+static int s_injected_down = 0;
+extern "C" const unsigned char *psx_debug_injected_keys(void) {
+    return s_injected_down > 0 ? s_injected_keys : nullptr;
+}
+
 /* Debug: inject a host key / gamepad button as an SDL event, so scripted
  * runs can drive host UI (the overlay) through the real event path. */
 extern "C" int psx_debug_push_host_key(const char *name, int down) {
     const SDL_Scancode sc = SDL_GetScancodeFromName(name ? name : "");
     if (sc == SDL_SCANCODE_UNKNOWN) return 0;
+    if ((int)sc < (int)SDL_SCANCODE_COUNT) {
+        if (down && !s_injected_keys[sc]) { s_injected_keys[sc] = 1; s_injected_down++; }
+        else if (!down && s_injected_keys[sc]) { s_injected_keys[sc] = 0; s_injected_down--; }
+    }
     SDL_Event ev;
     SDL_zero(ev);
 #if defined(PSX_SDL3)

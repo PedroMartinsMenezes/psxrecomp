@@ -4,6 +4,9 @@
  * (--port N). */
 
 #include "psx_sdl.h"
+
+/* psx_sdl.h shim: no host_key key injection in this binary. */
+extern "C" const unsigned char *psx_debug_injected_keys(void) { return nullptr; }
 #include "frame_pacing.h"
 #include "parity_trace.h"
 #include "device_trace.h"
