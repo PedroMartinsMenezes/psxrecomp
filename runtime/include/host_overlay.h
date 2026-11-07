@@ -38,6 +38,10 @@ void psx_host_active_pause_mark_view(void);
  * kept frame). A view mod can tell the first view build of a turn -- the
  * one whose display list the turn shows -- by a change of this counter. */
 uint32_t psx_host_active_pause_turn(void);
+/* Text a title mod appends to the window title (after two spaces), e.g. a
+ * debug camera's position; NULL or "" removes it. Copied; applied on the
+ * next frame tick, and kept with the FPS readout. Any thread. */
+void psx_host_set_title_suffix(const char *suffix);
 
 /* ---- P2: overlay draw callback ---------------------------------------------
  * Called once per presented frame by the OpenGL backend after the game image

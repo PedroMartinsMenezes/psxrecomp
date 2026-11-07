@@ -337,6 +337,24 @@ void gl_renderer_set_pgxp_depth(int on);
  * black). Needs gl_renderer_set_pgxp_depth(1) and PGXP geometry to show
  * anything but the clear value. OpenGL only. */
 void gl_renderer_set_depth_view(int on);
+/* Host scene (host-only debug view): world-space triangles drawn over the
+ * presented image with their own depth buffer, from a world -> clip matrix
+ * (column-major, 4 columns) the caller updates each frame. Batches draw
+ * [first, first + count) vertices with texture `texture` (index into the
+ * 256x256 RGBA pages handed to _set, -1 none). Vertex flags: 1 textured,
+ * 2 raw texture (no colour modulation). Data are copied. OpenGL only. */
+typedef struct {
+    float x, y, z, u, v;      /* position; texcoord in the 256x256 page (0..1) */
+    uint8_t r, g, b, flags;   /* colour (0x80 = 1.0 modulation), flags        */
+} GlHostVertex;
+typedef struct { int32_t texture; uint32_t first, count; } GlHostBatch;
+int  gl_renderer_host_scene_set(const GlHostVertex* v, uint32_t nverts,
+                                const GlHostBatch* b, uint32_t nbatches,
+                                const uint8_t* tex_rgba, uint32_t ntex,
+                                float clear_r, float clear_g, float clear_b);
+void gl_renderer_host_scene_view(const float m[16]);
+void gl_renderer_host_scene_clear(void);
+int  gl_renderer_host_scene_active(void);
 int  gl_renderer_get_depth_view(void);
 /* [video] texture_lod / anisotropic_filtering: mip-level emulation (box
  * average of the screen footprint, clamped to the primitive's UV bounds) for

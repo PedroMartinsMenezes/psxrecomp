@@ -667,6 +667,39 @@ static int fps_telemetry_enabled(void) {
     return s_fps_telemetry_enabled;
 }
 
+/* Title suffix from a title mod (psx_host_set_title_suffix): kept under a
+ * lock, applied on the frame tick (the thread that owns the window). */
+static std::mutex        s_title_mx;
+static std::string       s_title_suffix;
+static std::string       s_title_base;      /* the title before any suffix */
+static std::atomic<bool> s_title_dirty{false};
+
+extern "C" void psx_host_set_title_suffix(const char *suffix) {
+    std::lock_guard<std::mutex> lk(s_title_mx);
+    const std::string n = suffix ? suffix : "";
+    if (n == s_title_suffix) return;
+    s_title_suffix = n;
+    s_title_dirty = true;
+}
+
+static std::string title_suffix_get(void) {
+    std::lock_guard<std::mutex> lk(s_title_mx);
+    return s_title_suffix;
+}
+
+static void title_suffix_apply(void) {
+    if (!s_title_dirty || !sdl_window) return;   /* headless: no window */
+    s_title_dirty = false;
+    if (s_title_base.empty()) {
+        const char *t = SDL_GetWindowTitle(sdl_window);
+        if (t) s_title_base = t;
+    }
+    if (fps_telemetry_enabled()) return;   /* its own title carries the suffix */
+    const std::string sfx = title_suffix_get();
+    const std::string t = sfx.empty() ? s_title_base : s_title_base + "  " + sfx;
+    SDL_SetWindowTitle(sdl_window, t.c_str());
+}
+
 static void fps_telemetry_toggle(void) {
     const int enabled = fps_telemetry_enabled() ? 0 : 1;
     s_fps_telemetry_enabled = enabled;
@@ -674,6 +707,7 @@ static void fps_telemetry_toggle(void) {
     s_fps_last_frame = 0;
     if (!enabled && sdl_window && !s_fps_base_title.empty())
         SDL_SetWindowTitle(sdl_window, s_fps_base_title.c_str());
+    s_title_dirty = true;                   /* re-apply a title suffix */
     if (!enabled)
         host_osd_set_status(NULL);
     s_fps_base_title.clear();
@@ -9305,7 +9339,9 @@ static bool drain_host_events() {
                 host_osd_push("Capture mark needs a debug-tools build", 2000);
 #endif
             }
-            else if (!key_repeat &&
+            /* In the active pause F belongs to the title's view tools
+             * (Ridge Racer: FreezeCamera), so the readout toggle waits. */
+            else if (!key_repeat && !g_active_pause &&
                      host_keymap_match_event(HOST_KEYMAP_DISPLAY_PERF,
                                              (int)key, (int)scancode,
                                              (int)mod)) {
@@ -9434,6 +9470,7 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
     runtime_perf_frame_begin();
     RuntimePerfFrameScope runtime_perf_frame_scope;
     runtime_perf_diag_tick();
+    title_suffix_apply();
 
     /* Lightweight frontend telemetry from PR #13. Count simulated vblanks rather
      * than presents so turbo and skipped-frame modes still report game speed.
@@ -9448,7 +9485,8 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
             s_fps_last_frame = s_frame_count;
             if (sdl_window && s_fps_base_title.empty()) {
                 const char *title = SDL_GetWindowTitle(sdl_window);
-                if (title) s_fps_base_title = title;
+                if (!s_title_base.empty()) s_fps_base_title = s_title_base;
+                else if (title) s_fps_base_title = title;
             }
         } else if (frequency && now - s_fps_last_time >= frequency) {
             const double seconds = (double)(now - s_fps_last_time) / (double)frequency;
@@ -9478,6 +9516,13 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
                     size_t l = strlen(title);
                     snprintf(title + l, sizeof(title) - l, " [Present %.1f fps, %u hitch, max %u ms]",
                              sfps, hitch, worst);
+                }
+                {
+                    const std::string sfx = title_suffix_get();
+                    if (!sfx.empty()) {
+                        size_t l = strlen(title);
+                        snprintf(title + l, sizeof(title) - l, "  %s", sfx.c_str());
+                    }
                 }
                 SDL_SetWindowTitle(sdl_window, title);
             }
