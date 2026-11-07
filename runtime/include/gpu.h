@@ -137,8 +137,17 @@ typedef struct {
     uint16_t uv[3];         /* texcoord u | v << 8 (textured opcodes)       */
     uint16_t clut;          /* CLUT word (textured)                         */
     uint16_t tpage;         /* texture page word (textured)                 */
+    uint32_t twin;          /* texture window (GP0 E2 bits 0-19) in force   */
+    uint8_t  semi;          /* semi-transparent opcode (bit 1)              */
+    uint8_t  abr;           /* its blend mode: textured from the page word, */
+                            /* else the draw mode's (E1 bits 5-6)           */
 } GpuTriAppearance;
 int gpu_tri_appearance(uint64_t seq, GpuTriAppearance* out);
+/* Host-only view aid: while on, polygons whose three vertices carry PGXP
+ * depth (GTE-projected geometry) are not drawn; 2D drawing (backgrounds,
+ * sprites, HUD) still is. Changes VRAM, so only for frames that are thrown
+ * away (the active pause restores its snapshot each turn). */
+void gpu_host_hide_projected(int on);
 /* Non-zero when the frame that just reached vblank used two side-by-side draw
  * areas. Presentation-only helpers use this to expand a local split-screen
  * viewport without changing the underlying framebuffer or netplay hashes. */

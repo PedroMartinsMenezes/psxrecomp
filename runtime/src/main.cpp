@@ -8923,6 +8923,11 @@ static void active_pause_after_present(void) {
 
 extern "C" uint32_t psx_host_active_pause_turn(void) { return g_ap_turn; }
 
+/* A title mod asks for the active pause (host_overlay.h): taken on the next
+ * frame tick, on the thread that owns the hotkeys. */
+static std::atomic<bool> s_ap_request{false};
+extern "C" void psx_host_active_pause_request(void) { s_ap_request = true; }
+
 static bool hotkey_pause_event(const SDL_Event& ev) {
     if (ev.type != SDL_KEYDOWN) return false;
 #if defined(PSX_SDL3)
@@ -9471,6 +9476,7 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
     RuntimePerfFrameScope runtime_perf_frame_scope;
     runtime_perf_diag_tick();
     title_suffix_apply();
+    if (s_ap_request.exchange(false) && !g_active_pause) active_pause_toggle();
 
     /* Lightweight frontend telemetry from PR #13. Count simulated vblanks rather
      * than presents so turbo and skipped-frame modes still report game speed.

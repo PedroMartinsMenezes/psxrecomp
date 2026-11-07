@@ -341,18 +341,31 @@ void gl_renderer_set_depth_view(int on);
  * presented image with their own depth buffer, from a world -> clip matrix
  * (column-major, 4 columns) the caller updates each frame. Batches draw
  * [first, first + count) vertices with texture `texture` (index into the
- * 256x256 RGBA pages handed to _set, -1 none). Vertex flags: 1 textured,
- * 2 raw texture (no colour modulation). Data are copied. OpenGL only. */
+ * 256x256 RGBA pages handed to _set, -1 none); `blend` is the PlayStation
+ * blend mode (0-3) of the batch's semi-transparent triangles, -1 if none.
+ * Vertex flags: 1 textured, 2 raw texture (no colour modulation), 4 semi-
+ * transparent (textured: only texels whose alpha is 254, the STP bit; 0 is
+ * transparent). tw: texture window mask x / y, offset x / y (8-texel units,
+ * GP0 E2). lift: for a decal (a polygon the game drew over another in its
+ * plane), that plane's normal and a height: the vertex takes the depth of
+ * the point on its own view ray (from `eye`, the viewer in the vertices'
+ * frame, given with the matrix) that height nearer to the viewer's side of
+ * the plane. Its screen position is unchanged (so no cracks) and it stays on
+ * top from any view.
+ * clear_r < 0: transparent background (the game image shows).
+ * Data are copied. OpenGL only. */
 typedef struct {
     float x, y, z, u, v;      /* position; texcoord in the 256x256 page (0..1) */
     uint8_t r, g, b, flags;   /* colour (0x80 = 1.0 modulation), flags        */
+    uint8_t tw[4];            /* texture window                               */
+    float   lift[4];          /* decal: plane normal xyz, lift distance        */
 } GlHostVertex;
-typedef struct { int32_t texture; uint32_t first, count; } GlHostBatch;
+typedef struct { int32_t texture; uint32_t first, count; int32_t blend; } GlHostBatch;
 int  gl_renderer_host_scene_set(const GlHostVertex* v, uint32_t nverts,
                                 const GlHostBatch* b, uint32_t nbatches,
                                 const uint8_t* tex_rgba, uint32_t ntex,
                                 float clear_r, float clear_g, float clear_b);
-void gl_renderer_host_scene_view(const float m[16]);
+void gl_renderer_host_scene_view(const float m[16], const float eye[3]);
 void gl_renderer_host_scene_clear(void);
 int  gl_renderer_host_scene_active(void);
 int  gl_renderer_get_depth_view(void);

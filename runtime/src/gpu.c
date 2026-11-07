@@ -5060,7 +5060,16 @@ static void tri_appearance_note(const int idx[3]) {
         a->clut = (uint16_t)(gp0_cmd_buf[2] >> 16);
         a->tpage = (uint16_t)(gp0_cmd_buf[shaded ? 5 : 4] >> 16);
     }
+    a->twin = texture_window_value;
+    a->semi = (uint8_t)((op >> 1) & 1u);
+    a->abr = (uint8_t)(textured ? ((a->tpage >> 5) & 3u) : (semi_transparency & 3u));
 }
+
+/* gpu_host_hide_projected: the next triangle draw is skipped
+ * (g_gr_skip_triangle, gpu_render.c) when it has PGXP depth on all three. */
+static int s_host_hide_projected = 0;
+extern int g_gr_skip_triangle;
+void gpu_host_hide_projected(int on) { s_host_hide_projected = on ? 1 : 0; }
 
 int gpu_tri_appearance(uint64_t seq, GpuTriAppearance *out) {
     const GpuTriAppearance *a = &s_tri_app[seq % TRI_APP_CAP];
@@ -5114,6 +5123,7 @@ static void prepare_precise_triangle(int i0, int i1, int i2,
         gl_renderer_fg_source(id, pc, hd, vx, vy);
     }
     gr_set_perspective_triangle(0, 0.0f, 0.0f, 0.0f);
+    g_gr_skip_triangle = 0;              /* gpu_host_hide_projected: decided below */
     /* PGXP depth (G1.14) only reaches the renderer while a PGXP renderer
      * feature is on: with them off no depth command is sent per triangle. */
     const int want_depth = gl_renderer_pgxp_render_wanted();
@@ -5169,6 +5179,7 @@ static void prepare_precise_triangle(int i0, int i1, int i2,
         rec.y16[i] = fy[i];
         rec.z[i] = sz; /* receipt retains the hardware SZ, not the visual depth */
     }
+    g_gr_skip_triangle = s_host_hide_projected && vz[0] && vz[1] && vz[2];
     if (geometry) {
         tri_appearance_note(idx);        /* host tools: colour / texture */
         pgxp_note_triangle(n_precise);   /* G1.1 crack exposure: mixed share */

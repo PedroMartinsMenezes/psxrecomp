@@ -42,6 +42,9 @@ uint32_t psx_host_active_pause_turn(void);
  * debug camera's position; NULL or "" removes it. Copied; applied on the
  * next frame tick, and kept with the FPS readout. Any thread. */
 void psx_host_set_title_suffix(const char *suffix);
+/* Ask the host to enter the active pause (as its hotkey does) on the next
+ * frame tick; nothing when it is on already or unavailable. Any thread. */
+void psx_host_active_pause_request(void);
 
 /* ---- P2: overlay draw callback ---------------------------------------------
  * Called once per presented frame by the OpenGL backend after the game image

@@ -10309,11 +10309,16 @@ int gl_renderer_present_thread_json(char *out, size_t cap) {
 /* ---- Host scene (gl_renderer_host_scene_*) -------------------------------
  * A host-side 3D view drawn over the presented image: a title mod hands a
  * list of world-space triangles (position, page texcoord, vertex colour,
- * flags) grouped into batches by texture, the textures as 256x256 RGBA
- * pages, and each frame a world -> clip matrix. Drawn with its own depth
- * buffer into an offscreen target the size of the letterbox, then blitted
- * over the game image. Used to look at a frozen set of polygons from a free
- * camera. OpenGL only. */
+ * flags, texture window) grouped into batches by texture and blend mode,
+ * the textures as 256x256 RGBA pages, and each frame a world -> clip matrix.
+ * Drawn with its own depth buffer into an offscreen target the size of the
+ * letterbox, then composited over the game image: an opaque clear colour
+ * hides it, a transparent one (clear_r < 0) lets the game image show where
+ * no triangle is. PlayStation rules kept: texture window (E2) applied per
+ * texel, 0x0000 texels transparent, semi-transparency in a second pass with
+ * the four blend modes (textured: only texels with the STP bit, which the
+ * page carries as alpha 254). Used to look at a frozen set of polygons from
+ * a free camera. OpenGL only. */
 static GlHostVertex *s_hs_v = NULL;
 static uint32_t      s_hs_nv = 0;
 static GlHostBatch  *s_hs_b = NULL;
@@ -10322,13 +10327,15 @@ static uint8_t      *s_hs_tex = NULL;          /* ntex * 256 * 256 * 4 */
 static uint32_t      s_hs_ntex = 0;
 static int           s_hs_on = 0, s_hs_dirty = 0, s_hs_failed = 0;
 static float         s_hs_m[16];
-static float         s_hs_clear[3] = { 0.0f, 0.0f, 0.0f };
+static float         s_hs_eye[3];
+static float         s_hs_clear[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
 static GLuint        s_hs_prog = 0, s_hs_vao = 0, s_hs_vbo = 0;
+static GLuint        s_hs_cprog = 0, s_hs_cvao = 0;  /* composite */
 static GLuint        s_hs_fbo = 0, s_hs_ctex = 0, s_hs_drb = 0;
 static GLuint       *s_hs_gltex = NULL;
 static uint32_t      s_hs_gltex_n = 0;
 static int           s_hs_w = 0, s_hs_h = 0;
-static GLint         s_hs_uM = -1, s_hs_uTex = -1;
+static GLint         s_hs_uM = -1, s_hs_uTex = -1, s_hs_uPass = -1, s_hs_cuTex = -1, s_hs_uEye = -1;
 
 static void hs_free_cpu(void) {
     free(s_hs_v); free(s_hs_b); free(s_hs_tex);
@@ -10351,15 +10358,20 @@ int gl_renderer_host_scene_set(const GlHostVertex *v, uint32_t nverts,
     memcpy(s_hs_b, b, (size_t)nbatches * sizeof *s_hs_b);
     if (s_hs_tex) memcpy(s_hs_tex, tex_rgba, (size_t)ntex * 256u * 256u * 4u);
     s_hs_nv = nverts; s_hs_nb = nbatches; s_hs_ntex = s_hs_tex ? ntex : 0;
-    s_hs_clear[0] = clear_r; s_hs_clear[1] = clear_g; s_hs_clear[2] = clear_b;
+    if (clear_r < 0.0f) {
+        s_hs_clear[0] = s_hs_clear[1] = s_hs_clear[2] = s_hs_clear[3] = 0.0f;
+    } else {
+        s_hs_clear[0] = clear_r; s_hs_clear[1] = clear_g; s_hs_clear[2] = clear_b; s_hs_clear[3] = 1.0f;
+    }
     s_hs_dirty = 1;
     s_hs_on = 1;
     return 1;
 }
 
-void gl_renderer_host_scene_view(const float m[16]) {
+void gl_renderer_host_scene_view(const float m[16], const float eye[3]) {
     GL_RT_SYNC("host_scene_view");
     if (m) memcpy(s_hs_m, m, sizeof s_hs_m);
+    if (eye) memcpy(s_hs_eye, eye, sizeof s_hs_eye);
 }
 
 void gl_renderer_host_scene_clear(void) {
@@ -10378,50 +10390,114 @@ static void gl_host_scene_forget(void) {
         if (s_hs_drb) p_glDeleteRenderbuffers(1, &s_hs_drb);
         if (s_hs_vbo) p_glDeleteBuffers(1, &s_hs_vbo);
         if (s_hs_vao) p_glDeleteVertexArrays(1, &s_hs_vao);
+        if (s_hs_cvao) p_glDeleteVertexArrays(1, &s_hs_cvao);
         if (s_hs_prog) p_glDeleteProgram(s_hs_prog);
+        if (s_hs_cprog) p_glDeleteProgram(s_hs_cprog);
     }
     free(s_hs_gltex);
     s_hs_gltex = NULL; s_hs_gltex_n = 0;
     s_hs_prog = s_hs_vao = s_hs_vbo = s_hs_fbo = s_hs_ctex = s_hs_drb = 0;
+    s_hs_cprog = s_hs_cvao = 0;
     s_hs_w = s_hs_h = 0;
-    s_hs_uM = s_hs_uTex = -1;
+    s_hs_uM = s_hs_uTex = s_hs_uPass = s_hs_cuTex = s_hs_uEye = -1;
     s_hs_failed = 0;
     s_hs_dirty = 1;
+}
+
+/* PlayStation blend modes on the semi-transparent pass (B = behind, F = the
+ * polygon): 0 B/2+F/2, 1 B+F, 2 B-F, 3 B+F/4. Alpha accumulates (shown). */
+static void hs_blend_mode(int abr) {
+    glEnable(GL_BLEND);
+    switch (abr & 3) {
+    case 0:
+        p_glBlendColor(0.0f, 0.0f, 0.0f, 0.5f);
+        p_glBlendEquationSeparate(PSXGL_FUNC_ADD, PSXGL_FUNC_ADD);
+        p_glBlendFuncSeparate(PSXGL_CONSTANT_ALPHA, PSXGL_CONSTANT_ALPHA, GL_ONE, GL_ONE);
+        break;
+    case 1:
+        p_glBlendEquationSeparate(PSXGL_FUNC_ADD, PSXGL_FUNC_ADD);
+        p_glBlendFuncSeparate(GL_ONE, GL_ONE, GL_ONE, GL_ONE);
+        break;
+    case 2:
+        p_glBlendEquationSeparate(PSXGL_FUNC_REVERSE_SUBTRACT, PSXGL_FUNC_ADD);
+        p_glBlendFuncSeparate(GL_ONE, GL_ONE, GL_ONE, GL_ONE);
+        break;
+    default:
+        p_glBlendColor(0.0f, 0.0f, 0.0f, 0.25f);
+        p_glBlendEquationSeparate(PSXGL_FUNC_ADD, PSXGL_FUNC_ADD);
+        p_glBlendFuncSeparate(PSXGL_CONSTANT_ALPHA, GL_ONE, GL_ONE, GL_ONE);
+        break;
+    }
 }
 
 static void gl_draw_host_scene(int ww, int wh) {
     int lx, ly, lw, lh;
     if (!s_hs_on || s_hs_failed || !s_hs_nv) return;
     if (!s_hs_prog) {
+        /* vertex colour alpha = flags: 1 textured, 2 raw, 4 semi-transparent */
         static const char *vs =
             "#version 330\n"
             "layout(location = 0) in vec3 aPos;\n"
             "layout(location = 1) in vec2 aUV;\n"
             "layout(location = 2) in vec4 aCol;\n"
-            "uniform vec4 uM[4];\n"
-            "out vec2 vUV; out vec4 vCol;\n"
+            "layout(location = 3) in vec4 aTw;\n"
+            "layout(location = 4) in vec4 aLift;\n"
+            "uniform vec4 uM[4]; uniform vec3 uEye;\n"
+            "out vec2 vUV; out vec3 vCol; flat out int vFl; flat out ivec4 vTw;\n"
             "void main() {\n"
-            "  vUV = aUV; vCol = aCol;\n"
-            "  gl_Position = uM[0] * aPos.x + uM[1] * aPos.y + uM[2] * aPos.z + uM[3]; }\n";
-        /* flags in the colour alpha: 1 textured, 2 raw (no modulation) */
+            "  vUV = aUV; vCol = aCol.rgb; vFl = int(aCol.a * 255.0 + 0.5);\n"
+            "  vTw = ivec4(aTw * 255.0 + 0.5);\n"
+            "  vec4 p = uM[0] * aPos.x + uM[1] * aPos.y + uM[2] * aPos.z + uM[3];\n"
+            "  vec3 r = uEye - aPos; float L = length(r);\n"
+            "  if (aLift.w > 0.0 && p.w > 0.0 && L > 0.0) {\n"
+            "    r /= L;\n"
+            "    float s = max(abs(dot(r, aLift.xyz)), 0.05);\n"
+            "    vec3 q = aPos + r * min(aLift.w / s, 0.9 * L);\n"
+            "    vec4 m = uM[0] * q.x + uM[1] * q.y + uM[2] * q.z + uM[3];\n"
+            "    if (m.w > 0.0) p.z = m.z / m.w * p.w; }\n"
+            "  gl_Position = p; }\n";
         static const char *fs =
             "#version 330\n"
-            "uniform sampler2D uTex;\n"
-            "in vec2 vUV; in vec4 vCol; out vec4 oColor;\n"
+            "uniform sampler2D uTex; uniform int uPass;\n"
+            "in vec2 vUV; in vec3 vCol; flat in int vFl; flat in ivec4 vTw; out vec4 oColor;\n"
             "void main() {\n"
-            "  int fl = int(vCol.a * 255.0 + 0.5);\n"
-            "  vec3 c = vCol.rgb;\n"
-            "  if ((fl & 1) != 0) {\n"
-            "    vec4 t = texture(uTex, vUV);\n"
-            "    if (t.a < 0.5) discard;\n"
-            "    c = (fl & 2) != 0 ? t.rgb : min(t.rgb * vCol.rgb * 2.0, vec3(1.0));\n"
+            "  vec3 c = vCol; bool stp = true;\n"
+            "  if ((vFl & 1) != 0) {\n"
+            "    ivec2 t = ivec2(floor(vUV * 256.0)) & 255;\n"
+            "    ivec2 m = vTw.xy * 8;\n"
+            "    t = (t & ~m) | ((vTw.zw & vTw.xy) * 8);\n"
+            "    vec4 s = texelFetch(uTex, t, 0);\n"
+            "    if (s.a < 0.5) discard;\n"
+            "    stp = s.a < 0.999;\n"
+            "    c = (vFl & 2) != 0 ? s.rgb : min(s.rgb * vCol * 2.0, vec3(1.0));\n"
             "  }\n"
+            "  bool semi = (vFl & 4) != 0 && stp;\n"
+            "  if ((uPass == 1) != semi) discard;\n"
             "  oColor = vec4(c, 1.0); }\n";
+        static const char *cvs =
+            "#version 330\n"
+            "out vec2 vUV;\n"
+            "void main() {\n"
+            "  vec2 p = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1));\n"
+            "  vUV = p; gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0); }\n";
+        static const char *cfs =
+            "#version 330\n"
+            "uniform sampler2D uTex;\n"
+            "in vec2 vUV; out vec4 oColor;\n"
+            "void main() {\n"
+            "  vec4 s = texture(uTex, vUV);\n"
+            "  if (s.a < 0.5) discard;\n"
+            "  oColor = vec4(s.rgb, 1.0); }\n";
         s_hs_prog = build_program(vs, fs);
-        if (!s_hs_prog) { s_hs_failed = 1; return; }
+        s_hs_cprog = build_program(cvs, cfs);
+        if (!s_hs_prog || !s_hs_cprog) { s_hs_failed = 1; return; }
         s_hs_uM = p_glGetUniformLocation(s_hs_prog, "uM");
         s_hs_uTex = p_glGetUniformLocation(s_hs_prog, "uTex");
+        s_hs_uPass = p_glGetUniformLocation(s_hs_prog, "uPass");
+        s_hs_uEye = p_glGetUniformLocation(s_hs_prog, "uEye");
+        s_hs_cuTex = p_glGetUniformLocation(s_hs_cprog, "uTex");
         p_glGenVertexArrays(1, &s_hs_vao);
+        p_glGenVertexArrays(1, &s_hs_cvao);
         p_glGenBuffers(1, &s_hs_vbo);
         p_glBindVertexArray(s_hs_vao);
         p_glBindBuffer(PSXGL_ARRAY_BUFFER, s_hs_vbo);
@@ -10431,6 +10507,10 @@ static void gl_draw_host_scene(int ww, int wh) {
         p_glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(GlHostVertex), (void *)12);
         p_glEnableVertexAttribArray(2);
         p_glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(GlHostVertex), (void *)20);
+        p_glEnableVertexAttribArray(3);
+        p_glVertexAttribPointer(3, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(GlHostVertex), (void *)24);
+        p_glEnableVertexAttribArray(4);
+        p_glVertexAttribPointer(4, 4, GL_FLOAT, GL_FALSE, sizeof(GlHostVertex), (void *)28);
         p_glBindVertexArray(0);
         p_glBindBuffer(PSXGL_ARRAY_BUFFER, 0);
     }
@@ -10482,7 +10562,7 @@ static void gl_draw_host_scene(int ww, int wh) {
     glDisable(GL_BLEND);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glDepthMask(GL_TRUE);
-    glClearColor(s_hs_clear[0], s_hs_clear[1], s_hs_clear[2], 1.0f);
+    glClearColor(s_hs_clear[0], s_hs_clear[1], s_hs_clear[2], s_hs_clear[3]);
     glClearDepth(1.0);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     glEnable(GL_DEPTH_TEST);
@@ -10490,26 +10570,48 @@ static void gl_draw_host_scene(int ww, int wh) {
     glDisable(GL_CULL_FACE);
     p_glUseProgram(s_hs_prog);
     p_glUniform4fv(s_hs_uM, 4, s_hs_m);
+    p_glUniform3f(s_hs_uEye, s_hs_eye[0], s_hs_eye[1], s_hs_eye[2]);
     p_glUniform1i(s_hs_uTex, 0);
     p_glActiveTexture(PSXGL_TEXTURE0);
     p_glBindVertexArray(s_hs_vao);
-    for (uint32_t i = 0; i < s_hs_nb; i++) {
-        const GlHostBatch *b = &s_hs_b[i];
-        if (!b->count) continue;
-        glBindTexture(GL_TEXTURE_2D, (b->texture >= 0 && (uint32_t)b->texture < s_hs_gltex_n)
-                                         ? s_hs_gltex[b->texture] : 0);
-        glDrawArrays(GL_TRIANGLES, (GLint)b->first, (GLsizei)b->count);
+    /* Pass 0: everything opaque (depth written); pass 1: the semi-transparent
+     * parts, in batch order, blended, depth tested but not written. */
+    for (int pass = 0; pass < 2; pass++) {
+        p_glUniform1i(s_hs_uPass, pass);
+        if (pass == 1) glDepthMask(GL_FALSE);
+        for (uint32_t i = 0; i < s_hs_nb; i++) {
+            const GlHostBatch *b = &s_hs_b[i];
+            if (!b->count) continue;
+            if (pass == 1) {
+                if (b->blend < 0) continue;
+                hs_blend_mode(b->blend);
+            }
+            glBindTexture(GL_TEXTURE_2D, (b->texture >= 0 && (uint32_t)b->texture < s_hs_gltex_n)
+                                             ? s_hs_gltex[b->texture] : 0);
+            glDrawArrays(GL_TRIANGLES, (GLint)b->first, (GLsizei)b->count);
+        }
     }
+    glDisable(GL_BLEND);
+    p_glBlendEquationSeparate(PSXGL_FUNC_ADD, PSXGL_FUNC_ADD);
+    glDepthMask(GL_TRUE);
+    p_glBindVertexArray(0);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glDisable(GL_DEPTH_TEST);
+    /* Over the game image, inside the letterbox: pixels no triangle covered
+     * keep their clear alpha (0 = the game shows through). */
+    p_glBindFramebuffer(PSXGL_FRAMEBUFFER, 0);
+    glViewport(lx, ly, lw, lh);
+    glEnable(GL_BLEND);
+    p_glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+    p_glUseProgram(s_hs_cprog);
+    p_glUniform1i(s_hs_cuTex, 0);
+    glBindTexture(GL_TEXTURE_2D, s_hs_ctex);
+    p_glBindVertexArray(s_hs_cvao);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     p_glBindVertexArray(0);
     glBindTexture(GL_TEXTURE_2D, 0);
     p_glUseProgram(0);
-    glDisable(GL_DEPTH_TEST);
-    /* Over the game image, inside the letterbox. */
-    p_glBindFramebuffer(PSXGL_READ_FRAMEBUFFER, s_hs_fbo);
-    p_glBindFramebuffer(PSXGL_DRAW_FRAMEBUFFER, 0);
-    p_glBlitFramebuffer(0, 0, lw, lh, lx, ly, lx + lw, ly + lh, GL_COLOR_BUFFER_BIT, GL_NEAREST);
-    p_glBindFramebuffer(PSXGL_READ_FRAMEBUFFER, 0);
-    p_glBindFramebuffer(PSXGL_DRAW_FRAMEBUFFER, 0);
+    glDisable(GL_BLEND);
     glViewport(0, 0, ww, wh);
 }
 
