@@ -5065,6 +5065,39 @@ static void tri_appearance_note(const int idx[3]) {
     a->abr = (uint8_t)(textured ? ((a->tpage >> 5) & 3u) : (semi_transparency & 3u));
 }
 
+/* ---- Drawing primitives (gpu_flat_ring) --------------------------------- */
+static GpuFlatPrim  s_flat[GPU_FLAT_RING_CAP];
+static uint64_t     s_flat_total = 0;
+static GpuFlatPrim *s_flat_cur = NULL;     /* the primitive being executed */
+
+uint64_t gpu_flat_ring(const GpuFlatPrim **ring, uint32_t *cap) {
+    if (ring) *ring = s_flat;
+    if (cap) *cap = GPU_FLAT_RING_CAP;
+    return s_flat_total;
+}
+
+static uint16_t current_texpage(void);
+
+static void flat_note_begin(uint8_t op, int nwords) {
+    GpuFlatPrim *p = &s_flat[s_flat_total % GPU_FLAT_RING_CAP];
+    const int n = nwords < 12 ? nwords : 12;
+    memset(p, 0, sizeof *p);
+    p->seq = s_flat_total++;
+    p->op = op;
+    p->nwords = (uint8_t)n;
+    p->abr = (uint8_t)(semi_transparency & 3u);
+    p->tpage = current_texpage();
+    p->twin = texture_window_value;
+    p->area_x = (int16_t)draw_area_left;
+    p->area_y = (int16_t)draw_area_top;
+    p->area_w = (int16_t)((int)draw_area_right - (int)draw_area_left + 1);
+    p->area_h = (int16_t)((int)draw_area_bottom - (int)draw_area_top + 1);
+    p->ofs_x = (int16_t)draw_offset_x;
+    p->ofs_y = (int16_t)draw_offset_y;
+    for (int i = 0; i < n; i++) p->w[i] = gp0_cmd_buf[i];
+    s_flat_cur = p;
+}
+
 /* gpu_host_hide_projected: the next triangle draw is skipped
  * (g_gr_skip_triangle, gpu_render.c) when it has PGXP depth on all three. */
 static int s_host_hide_projected = 0;
@@ -5180,6 +5213,7 @@ static void prepare_precise_triangle(int i0, int i1, int i2,
         rec.z[i] = sz; /* receipt retains the hardware SZ, not the visual depth */
     }
     g_gr_skip_triangle = s_host_hide_projected && vz[0] && vz[1] && vz[2];
+    if (s_flat_cur && vz[0] && vz[1] && vz[2]) s_flat_cur->projected = 1;
     if (geometry) {
         tri_appearance_note(idx);        /* host tools: colour / texture */
         pgxp_note_triangle(n_precise);   /* G1.1 crack exposure: mixed share */
@@ -7682,6 +7716,8 @@ static void gp0_execute_command(void) {
     else if (opcode >= 0x80 && opcode <= 0xDF) gp0_copy_count++;
     else if (opcode >= 0xE1 && opcode <= 0xE6) gp0_env_count++;
 
+    if (opcode == 0x02 || (opcode >= 0x20 && opcode <= 0x3F) || (opcode >= 0x60 && opcode <= 0x7F))
+        flat_note_begin(opcode, gp0_words_needed);   /* host tools (gpu_flat_ring) */
     if (opcode >= 0x20 && opcode <= 0x7F && ws_shared_ui_packet()) {
         for (ws_shared_ui_copy = 0; ws_shared_ui_copy < 2; ws_shared_ui_copy++)
             gp0_dispatch_command(opcode);
@@ -7689,6 +7725,7 @@ static void gp0_execute_command(void) {
     } else {
         gp0_dispatch_command(opcode);
     }
+    s_flat_cur = NULL;
 }
 
 /* ---- Wireframe view (gpu_wireframe_set) -----------------------------------

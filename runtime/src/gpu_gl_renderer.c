@@ -10325,7 +10325,7 @@ static GlHostBatch  *s_hs_b = NULL;
 static uint32_t      s_hs_nb = 0;
 static uint8_t      *s_hs_tex = NULL;          /* ntex * 256 * 256 * 4 */
 static uint32_t      s_hs_ntex = 0;
-static int           s_hs_on = 0, s_hs_dirty = 0, s_hs_failed = 0;
+static int           s_hs_on = 0, s_hs_dirty = 0, s_hs_failed = 0, s_hs_lines = 0;
 static float         s_hs_m[16];
 static float         s_hs_eye[3];
 static float         s_hs_clear[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
@@ -10373,6 +10373,8 @@ void gl_renderer_host_scene_view(const float m[16], const float eye[3]) {
     if (m) memcpy(s_hs_m, m, sizeof s_hs_m);
     if (eye) memcpy(s_hs_eye, eye, sizeof s_hs_eye);
 }
+
+void gl_renderer_host_scene_show_lines(int on) { s_hs_lines = on ? 1 : 0; }
 
 void gl_renderer_host_scene_clear(void) {
     GL_RT_SYNC("host_scene_clear");
@@ -10428,6 +10430,28 @@ static void hs_blend_mode(int abr) {
         p_glBlendFuncSeparate(PSXGL_CONSTANT_ALPHA, GL_ONE, GL_ONE, GL_ONE);
         break;
     }
+}
+
+/* A screen-space layer of the host scene (1 backdrop, 3 front): batches in
+ * their order, each one's opaque then its semi-transparent parts. Depth
+ * state is the caller's; blending is left off. */
+static void hs_draw_layer_in_order(int layer) {
+    for (uint32_t i = 0; i < s_hs_nb; i++) {
+        const GlHostBatch *b = &s_hs_b[i];
+        if (!b->count || b->layer != layer) continue;
+        glBindTexture(GL_TEXTURE_2D, (b->texture >= 0 && (uint32_t)b->texture < s_hs_gltex_n)
+                                         ? s_hs_gltex[b->texture] : 0);
+        p_glUniform1i(s_hs_uPass, 0);
+        glDisable(GL_BLEND);
+        glDrawArrays(GL_TRIANGLES, (GLint)b->first, (GLsizei)b->count);
+        if (b->blend >= 0) {
+            p_glUniform1i(s_hs_uPass, 1);
+            hs_blend_mode(b->blend);
+            glDrawArrays(GL_TRIANGLES, (GLint)b->first, (GLsizei)b->count);
+        }
+    }
+    glDisable(GL_BLEND);
+    p_glBlendEquationSeparate(PSXGL_FUNC_ADD, PSXGL_FUNC_ADD);
 }
 
 static void gl_draw_host_scene(int ww, int wh) {
@@ -10574,14 +10598,28 @@ static void gl_draw_host_scene(int ww, int wh) {
     p_glUniform1i(s_hs_uTex, 0);
     p_glActiveTexture(PSXGL_TEXTURE0);
     p_glBindVertexArray(s_hs_vao);
-    /* Pass 0: everything opaque (depth written); pass 1: the semi-transparent
-     * parts, in batch order, blended, depth tested but not written. */
+    /* Backdrop (layer 1): no depth test or write. */
+    glDisable(GL_DEPTH_TEST);
+    glDepthMask(GL_FALSE);
+    hs_draw_layer_in_order(1);
+    glEnable(GL_DEPTH_TEST);
+    glDepthMask(GL_TRUE);
+    /* Pass 0: everything opaque (depth written), lines (layer 2) included;
+     * pass 1: the semi-transparent parts, in batch order, blended, depth
+     * tested but not written. */
     for (int pass = 0; pass < 2; pass++) {
         p_glUniform1i(s_hs_uPass, pass);
         if (pass == 1) glDepthMask(GL_FALSE);
         for (uint32_t i = 0; i < s_hs_nb; i++) {
             const GlHostBatch *b = &s_hs_b[i];
-            if (!b->count) continue;
+            if (!b->count || b->layer == 1 || b->layer == 3) continue;
+            if (b->layer == 2) {
+                if (pass == 0 && s_hs_lines) {
+                    glBindTexture(GL_TEXTURE_2D, 0);
+                    glDrawArrays(GL_LINES, (GLint)b->first, (GLsizei)b->count);
+                }
+                continue;
+            }
             if (pass == 1) {
                 if (b->blend < 0) continue;
                 hs_blend_mode(b->blend);
@@ -10593,6 +10631,8 @@ static void gl_draw_host_scene(int ww, int wh) {
     }
     glDisable(GL_BLEND);
     p_glBlendEquationSeparate(PSXGL_FUNC_ADD, PSXGL_FUNC_ADD);
+    /* Front (layer 3): over the world, depth tested, not written. */
+    hs_draw_layer_in_order(3);
     glDepthMask(GL_TRUE);
     p_glBindVertexArray(0);
     glBindTexture(GL_TEXTURE_2D, 0);

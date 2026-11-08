@@ -352,6 +352,12 @@ void gl_renderer_set_depth_view(int on);
  * frame, given with the matrix) that height nearer to the viewer's side of
  * the plane. Its screen position is unchanged (so no cracks) and it stays on
  * top from any view.
+ * Batch layer: 0 world (depth tested and written); 1 backdrop, drawn first,
+ * in batch order, without depth (a screen-space layer placed in the world:
+ * whatever world triangle covers it wins, as in the game); 2 lines (vertex
+ * pairs, GL_LINES, depth tested), shown only while _show_lines(1); 3 front,
+ * drawn last, in batch order, depth tested but not written (a screen-space
+ * layer the game drew over its 3D, such as the HUD).
  * clear_r < 0: transparent background (the game image shows).
  * Data are copied. OpenGL only. */
 typedef struct {
@@ -360,7 +366,8 @@ typedef struct {
     uint8_t tw[4];            /* texture window                               */
     float   lift[4];          /* decal: plane normal xyz, lift distance        */
 } GlHostVertex;
-typedef struct { int32_t texture; uint32_t first, count; int32_t blend; } GlHostBatch;
+typedef struct { int32_t texture; uint32_t first, count; int32_t blend, layer; } GlHostBatch;
+void gl_renderer_host_scene_show_lines(int on);
 int  gl_renderer_host_scene_set(const GlHostVertex* v, uint32_t nverts,
                                 const GlHostBatch* b, uint32_t nbatches,
                                 const uint8_t* tex_rgba, uint32_t ntex,

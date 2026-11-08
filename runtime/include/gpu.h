@@ -143,6 +143,27 @@ typedef struct {
                             /* else the draw mode's (E1 bits 5-6)           */
 } GpuTriAppearance;
 int gpu_tri_appearance(uint64_t seq, GpuTriAppearance* out);
+/* Drawing primitives as the GPU received them (GP0 fills 0x02 - in absolute
+ * VRAM coordinates, area_x / area_y give the drawing area then -, polygons
+ * 0x20-0x3F and rectangles 0x60-0x7F; lines are left out), with the state
+ * they used, in a
+ * ring of the last GPU_FLAT_RING_CAP. `projected` is set when some triangle
+ * of it had PGXP depth on all three vertices (GTE-projected geometry): the
+ * others are the screen-space 2D layer (backgrounds, sprites, HUD). Returns
+ * the number recorded so far; record n is ring[n % cap]. Host tools only. */
+#define GPU_FLAT_RING_CAP 16384u
+typedef struct {
+    uint64_t seq;
+    uint8_t  op, nwords, projected;
+    uint8_t  abr;           /* E1 bits 5-6 in force (untextured blend mode) */
+    uint16_t tpage;         /* E1 texture page in force (rectangles)        */
+    uint32_t twin;          /* texture window (GP0 E2 bits 0-19) in force   */
+    int16_t  area_x, area_y; /* drawing area top-left in force              */
+    int16_t  area_w, area_h; /* its size (the GPU clips to it)               */
+    int16_t  ofs_x, ofs_y;   /* drawing offset in force (E5)                 */
+    uint32_t w[12];         /* the packet                                   */
+} GpuFlatPrim;
+uint64_t gpu_flat_ring(const GpuFlatPrim** ring, uint32_t* cap);
 /* Host-only view aid: while on, polygons whose three vertices carry PGXP
  * depth (GTE-projected geometry) are not drawn; 2D drawing (backgrounds,
  * sprites, HUD) still is. Changes VRAM, so only for frames that are thrown
