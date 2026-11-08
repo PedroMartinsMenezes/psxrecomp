@@ -5066,6 +5066,7 @@ static void tri_appearance_note(const int idx[3]) {
 }
 
 /* ---- Drawing primitives (gpu_flat_ring) --------------------------------- */
+static int s_pick_on;                      /* polygon picker (gpu_pick_*, below) */
 static GpuFlatPrim  s_flat[GPU_FLAT_RING_CAP];
 static uint64_t     s_flat_total = 0;
 static GpuFlatPrim *s_flat_cur = NULL;     /* the primitive being executed */
@@ -5122,10 +5123,15 @@ static void prepare_precise_triangle(int i0, int i1, int i2,
             ws_native_wide_active() &&
             psx_gpu_triangle_oversize(raw_x,raw_y,0,1,2));
     }
-    if (gr_backend() == GR_BACKEND_OPENGL &&
-        gl_renderer_frame_generation() != gte_fg_source_enabled())
-        gte_fg_source_set(gl_renderer_frame_generation());   /* from the next projection */
-    if (gr_backend() == GR_BACKEND_OPENGL && gte_fg_source_enabled()) {
+    {
+        /* The GTE's vertex sources: frame generation's, and the polygon
+         * picker's identities (gpu_pick_*). From the next projection. */
+        const int want_src = gl_renderer_frame_generation() || s_pick_on;
+        if (gr_backend() == GR_BACKEND_OPENGL && want_src != gte_fg_source_enabled())
+            gte_fg_source_set(want_src);
+    }
+    if (gr_backend() == GR_BACKEND_OPENGL && gte_fg_source_enabled() &&
+        gl_renderer_frame_generation()) {
         /* Frame generation re-projects vertices from their camera-space source. */
         uint32_t id[3] = { 0, 0, 0 };
         int32_t pc[9] = { 0 }, hd[3] = { 0, 0, 0 };
@@ -7745,6 +7751,7 @@ typedef struct {
     GpuWireEdge e[WF_MAX_EDGES];
 } WireSlot;
 static int s_wireframe = 0;
+static int s_pick_on = 0;                  /* polygon picker (gpu_pick_*) */
 static WireSlot s_wf[WF_SLOTS];
 static GpuWireEdge s_wf_pub[WF_MAX_EDGES];
 static volatile uint32_t s_wf_pub_n = 0;
@@ -7762,7 +7769,7 @@ int  gpu_wireframe_enabled(void)    { return s_wireframe; }
 
 uint32_t gpu_wireframe_edges(const GpuWireEdge** out) {
     if (out) *out = s_wf_pub;
-    return s_wireframe ? s_wf_pub_n : 0;
+    return (s_wireframe || s_pick_on) ? s_wf_pub_n : 0;
 }
 
 static WireSlot* wf_slot_for(uint32_t key) {
@@ -7822,12 +7829,15 @@ uint32_t gpu_frame_polygons(uint32_t* tris, uint32_t* quads) {
     return s_pc_pub_frames;
 }
 
+static void pick_note_display_start(uint32_t key);   /* polygon picker, below */
+
 /* The game swapped its display to (x, y): publish that buffer's edges. */
 static void wf_note_display_start(uint32_t x, uint32_t y) {
     const uint32_t key = (x & 0xFFFFu) | (y << 16);
     WireSlot *shown = NULL;
     pc_note_display_start(key);
-    if (!s_wireframe) return;
+    pick_note_display_start(key);
+    if (!s_wireframe && !s_pick_on) { s_wf_pub_n = 0; return; }
     for (int i = 0; i < WF_SLOTS; i++)
         if (s_wf[i].key == key) shown = &s_wf[i];
     if (shown) {
@@ -7877,9 +7887,141 @@ static void wf_record_polygon(uint8_t opcode) {
     }
 }
 
+/* ---- Polygon picker (gpu_pick_*) ------------------------------------------
+ * Host-only. While on, the polygon (GP0 0x20-0x3F packet, known by its packet
+ * address) under a point of the display is found per drawing buffer (the
+ * last one drawn there, as the GPU paints) and published with the buffer at
+ * its GP1(05h) swap, like the wireframe lists. Selected packets are not
+ * filled: their edges go to the wireframe overlay instead. Changes VRAM, so
+ * meant for frames that are thrown away (the active pause). */
+#define PICK_MAX_SEL 4096
+static float    s_pick_x = -1.0f, s_pick_y = -1.0f;
+static uint32_t s_pick_sel[PICK_MAX_SEL];
+static uint32_t s_pick_nsel = 0;
+static uint32_t s_pick_slot_key[WF_SLOTS] = { 0xFFFFFFFFu, 0xFFFFFFFFu };
+static uint32_t s_pick_slot_hit[WF_SLOTS] = { 0xFFFFFFFFu, 0xFFFFFFFFu };
+static volatile uint32_t s_pick_pub = 0xFFFFFFFFu;
+static volatile uint32_t s_pick_shown = 0xFFFFFFFFu;   /* s_pick_pub at the last present */
+
+void gpu_pick_set(int on) {
+    s_pick_on = on ? 1 : 0;
+    if (!s_pick_on) s_pick_pub = s_pick_shown = 0xFFFFFFFFu;
+}
+/* The renderer presents: what is published now is what the user sees (the
+ * active pause replays more swaps between two presents than it shows). */
+void gpu_pick_presented(void) { s_pick_shown = s_pick_pub; }
+int  gpu_pick_enabled(void) { return s_pick_on; }
+void gpu_pick_point(float x, float y) { s_pick_x = x; s_pick_y = y; }
+uint32_t gpu_pick_hovered(void) { return s_pick_on ? s_pick_shown : 0xFFFFFFFFu; }
+void gpu_pick_clear(void) { s_pick_nsel = 0; }
+uint32_t gpu_pick_selected_count(void) { return s_pick_nsel; }
+
+static int pick_find(uint32_t addr) {
+    for (uint32_t i = 0; i < s_pick_nsel; i++)
+        if (s_pick_sel[i] == addr) return (int)i;
+    return -1;
+}
+
+int gpu_pick_toggle(uint32_t addr) {
+    const int i = addr == 0xFFFFFFFFu ? -2 : pick_find(addr);
+    if (i == -2) return 0;
+    if (i >= 0) { s_pick_sel[i] = s_pick_sel[--s_pick_nsel]; return 0; }
+    if (s_pick_nsel >= PICK_MAX_SEL) return 0;
+    s_pick_sel[s_pick_nsel++] = addr;
+    return 1;
+}
+
+/* A polygon's identity, the same whatever the camera did and wherever the
+ * game built its packet: the title's (gpu_pick_set_id_fn, e.g. the input
+ * polygon a packet was built from), else its vertices' model-space sources
+ * (gte_fg_source_lookup: the projecting function and the model vertex) combined,
+ * else (2D, CPU-built) the packet address. */
+static uint32_t (*s_pick_id_fn)(uint32_t packet_addr) = NULL;
+void gpu_pick_set_id_fn(uint32_t (*fn)(uint32_t packet_addr)) { s_pick_id_fn = fn; }
+
+static uint32_t pick_poly_id(uint8_t opcode) {
+    const int quad = (opcode & 0x08) != 0, textured = (opcode & 0x04) != 0, shaded = (opcode & 0x10) != 0;
+    const uint32_t addr = gp0_cmd_source_addr;
+    uint32_t v[4], h = 2166136261u;
+    int idx = 1, n = quad ? 4 : 3;
+    if (addr == 0xFFFFFFFFu) return 0xFFFFFFFFu;
+    if (s_pick_id_fn) {
+        const uint32_t id = s_pick_id_fn(addr);
+        if (id) return id;
+    }
+    if (!gte_fg_source_enabled()) return addr;
+    for (int i = 0; i < n; i++) {
+        GteFgSrc c[2];
+        int k;
+        if (i > 0 && shaded) idx++;
+        k = gte_fg_source_lookup(gp0_cmd_buf[idx++], c);
+        if (textured) idx++;
+        if (k <= 0) return addr;                 /* a vertex no projection made */
+        v[i] = (k == 2 && c[1].id < c[0].id) ? c[1].id : c[0].id;
+    }
+    for (int i = 1; i < n; i++)                  /* order-free: sorted */
+        for (int j = i; j > 0 && v[j - 1] > v[j]; j--) { const uint32_t t = v[j]; v[j] = v[j - 1]; v[j - 1] = t; }
+    for (int i = 0; i < n; i++)
+        for (int b = 0; b < 4; b++) h = (h ^ ((v[i] >> (8 * b)) & 0xFFu)) * 16777619u;
+    return 0x40000000u | (h & 0x3FFFFFFFu);      /* apart from RAM addresses */
+}
+
+static void pick_note_display_start(uint32_t key) {
+    int shown = -1;
+    for (int i = 0; i < WF_SLOTS; i++)
+        if (s_pick_slot_key[i] == key) shown = i;
+    if (s_pick_on) s_pick_pub = shown >= 0 ? s_pick_slot_hit[shown] : 0xFFFFFFFFu;
+    for (int i = 0; i < WF_SLOTS; i++) {
+        if (i != shown) s_pick_slot_key[i] = 0xFFFFFFFFu;
+        s_pick_slot_hit[i] = 0xFFFFFFFFu;
+    }
+}
+
+static int pick_in_tri(float px, float py, const int32_t *x, const int32_t *y, int a, int b, int c) {
+    const float d1 = (float)(x[b] - x[a]) * (py - (float)y[a]) - (float)(y[b] - y[a]) * (px - (float)x[a]);
+    const float d2 = (float)(x[c] - x[b]) * (py - (float)y[b]) - (float)(y[c] - y[b]) * (px - (float)x[b]);
+    const float d3 = (float)(x[a] - x[c]) * (py - (float)y[c]) - (float)(y[a] - y[c]) * (px - (float)x[c]);
+    const int neg = d1 < 0.0f || d2 < 0.0f || d3 < 0.0f, pos = d1 > 0.0f || d2 > 0.0f || d3 > 0.0f;
+    return !(neg && pos) && (neg || pos);
+}
+
+/* The packet under the pick point? (draw-area relative, as the display). */
+static void pick_test_polygon(uint8_t opcode, uint32_t id) {
+    const int quad = (opcode & 0x08) != 0, textured = (opcode & 0x04) != 0, shaded = (opcode & 0x10) != 0;
+    const uint32_t key = (draw_area_left & 0xFFFFu) | (draw_area_top << 16);
+    int32_t vx[4], vy[4];
+    int idx = 1, slot = -1;
+    /* The buffer is known as drawn into, hit or not. */
+    for (int i = 0; i < WF_SLOTS && slot < 0; i++)
+        if (s_pick_slot_key[i] == key) slot = i;
+    for (int i = 0; i < WF_SLOTS && slot < 0; i++)
+        if (s_pick_slot_key[i] == 0xFFFFFFFFu) { slot = i; s_pick_slot_key[i] = key; s_pick_slot_hit[i] = 0xFFFFFFFFu; }
+    if (slot < 0) { slot = 0; s_pick_slot_key[0] = key; s_pick_slot_hit[0] = 0xFFFFFFFFu; }
+    if (s_pick_x < 0.0f || id == 0xFFFFFFFFu) return;
+    for (int i = 0; i < (quad ? 4 : 3); i++) {
+        if (i > 0 && shaded) idx++;
+        parse_vertex(gp0_cmd_buf[idx++], &vx[i], &vy[i]);
+        vx[i] += draw_offset_x - (int32_t)draw_area_left;
+        vy[i] += draw_offset_y - (int32_t)draw_area_top;
+        if (textured) idx++;
+    }
+    if (!pick_in_tri(s_pick_x, s_pick_y, vx, vy, 0, 1, 2) &&
+        !(quad && pick_in_tri(s_pick_x, s_pick_y, vx, vy, 1, 2, 3)))
+        return;
+    s_pick_slot_hit[slot] = id;
+}
+
 static void gp0_dispatch_command(uint8_t opcode) {
     if (opcode >= 0x20 && opcode <= 0x3F) {
         pc_count_polygon(opcode);
+        if (s_pick_on) {
+            const uint32_t id = pick_poly_id(opcode);
+            pick_test_polygon(opcode, id);
+            if (s_pick_nsel && id != 0xFFFFFFFFu && pick_find(id) >= 0) {
+                wf_record_polygon(opcode);     /* outline only, not filled */
+                return;
+            }
+        }
         if (s_wireframe) wf_record_polygon(opcode);   /* then drawn as usual */
     }
     switch (opcode) {

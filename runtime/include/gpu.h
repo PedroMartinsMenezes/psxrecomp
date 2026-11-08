@@ -120,6 +120,25 @@ void gpu_wireframe_set(int enabled);
 int  gpu_wireframe_enabled(void);
 /* The published edges (the frame on display); count, 0 when off. */
 uint32_t gpu_wireframe_edges(const GpuWireEdge** out);
+/* Polygon picker (host only, frames that are thrown away: the active pause).
+ * While on, the polygon (GP0 0x20-0x3F packet, known by an identity that
+ * survives camera moves and packet reallocation: the title's id function,
+ * else its vertices' model-space sources, else the packet address) under the
+ * point (display pixels, gpu_pick_point; negative = none) in the
+ * frame last presented is gpu_pick_hovered() (0xFFFFFFFF none), and selected
+ * packets are drawn as outlines on the wireframe overlay instead of filled.
+ * gpu_pick_toggle returns 1 when the packet is now selected. */
+void     gpu_pick_set(int on);
+int      gpu_pick_enabled(void);
+void     gpu_pick_point(float x, float y);
+uint32_t gpu_pick_hovered(void);
+int      gpu_pick_toggle(uint32_t addr);
+void     gpu_pick_clear(void);
+uint32_t gpu_pick_selected_count(void);
+void     gpu_pick_presented(void);   /* renderer: called at each present */
+/* Title hook: a packet address -> the identity of what it was built from
+ * (e.g. the input polygon record), 0 when unknown. Emulation thread. */
+void     gpu_pick_set_id_fn(uint32_t (*fn)(uint32_t packet_addr));
 
 /* Polygons (GP0 0x20-0x3F) drawn into the buffer now on display, split into
  * triangles and quads, published at each GP1(05h) swap. Returns a counter of

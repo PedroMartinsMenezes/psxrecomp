@@ -337,6 +337,10 @@ void gl_renderer_set_pgxp_depth(int on);
  * black). Needs gl_renderer_set_pgxp_depth(1) and PGXP geometry to show
  * anything but the clear value. OpenGL only. */
 void gl_renderer_set_depth_view(int on);
+/* A point given as a fraction of the window (0..1 from the top-left) ->
+ * display pixels of the game image under it (letterbox of the last
+ * present). Returns 0 outside the image or before any present. */
+int  gl_renderer_window_to_display(float fx, float fy, float* dx, float* dy);
 /* Host scene (host-only debug view): world-space triangles drawn over the
  * presented image with their own depth buffer, from a world -> clip matrix
  * (column-major, 4 columns) the caller updates each frame. Batches draw

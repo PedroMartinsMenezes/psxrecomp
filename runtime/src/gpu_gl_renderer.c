@@ -10808,11 +10808,33 @@ static void gl_wireframe_forget(void) {
     s_wf_failed = 0;
 }
 
+static volatile int s_last_ww = 0, s_last_wh = 0;   /* window of the last present */
+
+int gl_renderer_window_to_display(float fx, float fy, float *dx, float *dy) {
+    GpuDisplayInfo di;
+    int lx, ly, lw, lh;
+    const int ww = s_last_ww, wh = s_last_wh;
+    float nx, ny;
+    if (ww <= 0 || wh <= 0) return 0;
+    gpu_get_display_info(&di);
+    if (di.width == 0 || di.height == 0) return 0;
+    letterbox_rect(ww, wh, &lx, &ly, &lw, &lh);
+    if (lw <= 0 || lh <= 0) return 0;
+    nx = (fx * (float)ww - (float)lx) / (float)lw;
+    ny = (fy * (float)wh - (float)(wh - ly - lh)) / (float)lh;   /* GL rows grow upwards */
+    if (nx < 0.0f || nx >= 1.0f || ny < 0.0f || ny >= 1.0f) return 0;
+    if (dx) *dx = nx * (float)di.width;
+    if (dy) *dy = ny * (float)di.height;
+    return 1;
+}
+
 static void gl_draw_wireframe_overlay(int ww, int wh) {
     const GpuWireEdge *e = NULL;
     const uint32_t n = gpu_wireframe_edges(&e);
     GpuDisplayInfo di;
     int lx, ly, lw, lh;
+    s_last_ww = ww; s_last_wh = wh;
+    gpu_pick_presented();                 /* the picker: what is on screen now */
     if (!n || !e || s_wf_failed) return;
     gpu_get_display_info(&di);
     if (di.width == 0 || di.height == 0) return;
@@ -10869,7 +10891,8 @@ static void gl_draw_wireframe_overlay(int ww, int wh) {
     glViewport(lx, ly, lw, lh);
     glLineWidth(1.0f);
     p_glUseProgram(s_wf_prog);
-    p_glUniform4f(s_wf_uColor, 1.0f, 1.0f, 1.0f, 0.5f);
+    /* the picker's selected outlines alone: opaque */
+    p_glUniform4f(s_wf_uColor, 1.0f, 1.0f, 1.0f, gpu_wireframe_enabled() ? 0.5f : 1.0f);
     p_glBindVertexArray(s_wf_vao);
     p_glBindBuffer(PSXGL_ARRAY_BUFFER, s_wf_vbo);
     p_glBufferData(PSXGL_ARRAY_BUFFER, (GLsizeiptr)((size_t)n * 4u * sizeof(float)),
