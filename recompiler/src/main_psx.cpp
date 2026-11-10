@@ -24,6 +24,7 @@
 #include "rabbitizer.hpp"
 #include "fmt/format.h"
 #include "write_if_changed.h"
+#include "toml.hpp"
 
 /* Baked emitter-source hash (recompiler/CMakeLists.txt custom command; same
  * hash_codegen.cmake + canonical source list as the runtime's overlay cache
@@ -83,6 +84,120 @@ void materialize_alias_groups(PSXRecomp::FunctionAnalysisResult& result,
             result.functions.push_back(af);
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Symbol names in the generated C (symbols.toml next to game.toml).
+//
+// Names are written as comments only: every C symbol stays func_XXXXXXXX
+// (dispatch, overrides and tools key on that form), and nothing that changes
+// what the code does depends on them. This pass runs here, on the finished
+// text, rather than in the emitters, so naming a function never moves the
+// codegen hash (and with it every savestate's acceptance).
+// ---------------------------------------------------------------------------
+struct SymbolName { std::string name, status, note; };
+using SymbolNames = std::map<uint32_t, SymbolName>;
+
+SymbolNames load_symbol_names(const std::filesystem::path& path) {
+    SymbolNames out;
+    std::error_code ec;
+    if (path.empty() || !std::filesystem::exists(path, ec)) return out;
+    const auto root = toml::parse(path.string());
+    if (!root.contains("func")) return out;
+    const auto& arr = toml::find(root, "func");
+    if (!arr.is_array()) return out;
+    for (const auto& e : arr.as_array()) {
+        if (!e.contains("pc") || !e.contains("name")) continue;
+        const auto& pcv = toml::find(e, "pc");
+        uint32_t pc = pcv.is_integer()
+            ? static_cast<uint32_t>(pcv.as_integer())
+            : static_cast<uint32_t>(std::stoul(pcv.as_string(), nullptr, 0));
+        SymbolName s;
+        s.name = toml::find<std::string>(e, "name");
+        if (s.name.empty()) continue;
+        if (e.contains("status")) s.status = toml::find<std::string>(e, "status");
+        if (e.contains("note")) s.note = toml::find<std::string>(e, "note");
+        out[pc] = s;
+    }
+    return out;
+}
+
+bool parse_hex8(const std::string& s, size_t pos, uint32_t& v) {
+    if (pos + 8 > s.size()) return false;
+    v = 0;
+    for (size_t i = pos; i < pos + 8; ++i) {
+        const char c = s[i];
+        uint32_t d;
+        if (c >= '0' && c <= '9') d = uint32_t(c - '0');
+        else if (c >= 'A' && c <= 'F') d = uint32_t(c - 'A' + 10);
+        else return false;
+        v = (v << 4) | d;
+    }
+    return true;
+}
+
+std::string comment_safe(std::string s) {
+    for (size_t p; (p = s.find("*/")) != std::string::npos;) s.replace(p, 2, "* /");
+    return s;
+}
+
+// Annotates, line by line:
+//   void func_X(CPUState* cpu)        -> a "/* Name - status: note */" line above
+//   ... func_X(CPUState* cpu);        -> trailing "/* Name */" (decls / externs)
+//   /* Address: 0xX, ...              -> "/* Name - Address: 0xX, ..."
+//   /* CPS jal -> 0xX */              -> "/* CPS jal -> 0xX Name */"
+//   func_X(cpu);  /* jal */           -> "/* jal Name */"
+std::string annotate_symbol_names(const std::string& text, const SymbolNames& names) {
+    if (names.empty()) return text;
+    std::string out;
+    out.reserve(text.size() + text.size() / 64);
+    size_t start = 0;
+    while (start < text.size()) {
+        size_t end = text.find('\n', start);
+        const bool has_nl = end != std::string::npos;
+        if (!has_nl) end = text.size();
+        std::string line = text.substr(start, end - start);
+        start = has_nl ? end + 1 : end;
+
+        uint32_t a = 0;
+        const SymbolName* sym = nullptr;
+        auto lookup = [&](uint32_t addr) {
+            auto it = names.find(addr);
+            return it == names.end() ? nullptr : &it->second;
+        };
+        size_t p;
+        if ((p = line.find("void func_")) != std::string::npos &&
+            parse_hex8(line, p + 10, a) &&
+            line.compare(p + 18, 15, "(CPUState* cpu)") == 0 &&
+            (sym = lookup(a)) != nullptr) {
+            const bool decl = line.find(';', p) != std::string::npos;
+            if (decl) {
+                line += fmt::format("  /* {} */", sym->name);
+            } else if (p == 0) {
+                std::string head = sym->name;
+                if (!sym->status.empty() || !sym->note.empty()) {
+                    head += " - " + sym->status;
+                    if (!sym->note.empty())
+                        head += (sym->status.empty() ? "" : ": ") + sym->note;
+                }
+                out += "/* " + comment_safe(head) + " */\n";
+            }
+        } else if ((p = line.find("/* Address: 0x")) != std::string::npos &&
+                   parse_hex8(line, p + 14, a) && (sym = lookup(a)) != nullptr) {
+            line.insert(p + 3, sym->name + " - ");
+        } else if ((p = line.find("/* CPS jal -> 0x")) != std::string::npos &&
+                   parse_hex8(line, p + 16, a) && (sym = lookup(a)) != nullptr &&
+                   line.compare(p + 24, 3, " */") == 0) {
+            line.insert(p + 24, " " + sym->name);
+        } else if ((p = line.find("(cpu);  /* jal */")) != std::string::npos &&
+                   p >= 13 && line.compare(p - 13, 5, "func_") == 0 &&
+                   parse_hex8(line, p - 8, a) && (sym = lookup(a)) != nullptr) {
+            line.insert(p + 14, " " + sym->name);
+        }
+        out += line;
+        if (has_nl) out += '\n';
+    }
+    return out;
 }
 
 } // namespace
@@ -1768,6 +1883,23 @@ static int psxrecomp_game_main(int argc, char** argv) {
     // the on-disk representation changes. Function bodies are byte-identical
     // to what full_c_code would have contained; see
     // CodeGenerator::last_gen_funcs() / build_shared_decls_header().
+    // Function names from symbols.toml beside game.toml, written as comments
+    // (annotate_symbol_names). Game compiles only; overlays stay unnamed.
+    SymbolNames symbol_names;
+    if (!overlay_mode && !config_path.empty()) {
+        const auto sym_path =
+            std::filesystem::path(config_path).parent_path() / "symbols.toml";
+        try {
+            symbol_names = load_symbol_names(sym_path);
+        } catch (const std::exception& e) {
+            fmt::print(stderr, "ERROR: {}: {}\n", sym_path.string(), e.what());
+            return 1;
+        }
+        if (!symbol_names.empty())
+            fmt::print("Naming {} function(s) from {}\n", symbol_names.size(),
+                       sym_path.string());
+    }
+
     if (overlay_mode) {
         // Overlays are single small TUs consumed by compile_overlays.py, which
         // reads <stem>_full.c directly. Emit the monolith; the split path below
@@ -1784,8 +1916,9 @@ static int psxrecomp_game_main(int argc, char** argv) {
         // 1. Shared declarations header (write-if-changed preserves Ninja mtimes).
         std::filesystem::path decls_filename = out_dir / (exe_stem + "_decls.h");
         {
-            const std::string decls =
-                codegen.build_shared_decls_header(all_gen_funcs, variant_alias_decls);
+            const std::string decls = annotate_symbol_names(
+                codegen.build_shared_decls_header(all_gen_funcs, variant_alias_decls),
+                symbol_names);
             if (write_file_if_changed(decls_filename, decls)) {
                 fmt::print("✓ Saved shared decls header to {}\n", decls_filename.string());
             } else {
@@ -1829,7 +1962,7 @@ static int psxrecomp_game_main(int argc, char** argv) {
             if (shard_lines > 0 && shard_lines + gf.line_count > SHARD_LINE_BUDGET) {
                 flush_shard();
             }
-            shard_buf << gf.full_code << "\n";
+            shard_buf << annotate_symbol_names(gf.full_code, symbol_names) << "\n";
             shard_lines += gf.line_count;
         }
         flush_shard();
@@ -1878,6 +2011,7 @@ static int psxrecomp_game_main(int argc, char** argv) {
             fmt::print(stderr, "ERROR: {}\n", dispatch_error);
             return 1;
         }
+        dispatch_source = annotate_symbol_names(dispatch_source, symbol_names);
         // Entries of the home compile, plus those of its segment variants.
         size_t variant_entries = 0;
         for (size_t u = 1; u < dispatch_units.size(); ++u)
