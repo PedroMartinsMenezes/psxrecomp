@@ -7751,6 +7751,7 @@ typedef struct {
     GpuWireEdge e[WF_MAX_EDGES];
 } WireSlot;
 static int s_wireframe = 0;
+static int s_wf_capture = 0;               /* other consumers (second view) */
 static int s_pick_on = 0;                  /* polygon picker (gpu_pick_*) */
 static WireSlot s_wf[WF_SLOTS];
 static GpuWireEdge s_wf_pub[WF_MAX_EDGES];
@@ -7770,6 +7771,18 @@ int  gpu_wireframe_enabled(void)    { return s_wireframe; }
 uint32_t gpu_wireframe_edges(const GpuWireEdge** out) {
     if (out) *out = s_wf_pub;
     return (s_wireframe || s_pick_on) ? s_wf_pub_n : 0;
+}
+
+void gpu_wireframe_capture_set(int on) {
+    const int was = s_wireframe || s_wf_capture;
+    s_wf_capture += on ? 1 : -1;
+    if (s_wf_capture < 0) s_wf_capture = 0;
+    if (was != (s_wireframe || s_wf_capture)) wf_clear_all();
+}
+
+uint32_t gpu_wireframe_edges_all(const GpuWireEdge** out) {
+    if (out) *out = s_wf_pub;
+    return (s_wireframe || s_pick_on || s_wf_capture) ? s_wf_pub_n : 0;
 }
 
 static WireSlot* wf_slot_for(uint32_t key) {
@@ -7837,7 +7850,7 @@ static void wf_note_display_start(uint32_t x, uint32_t y) {
     WireSlot *shown = NULL;
     pc_note_display_start(key);
     pick_note_display_start(key);
-    if (!s_wireframe && !s_pick_on) { s_wf_pub_n = 0; return; }
+    if (!s_wireframe && !s_pick_on && !s_wf_capture) { s_wf_pub_n = 0; return; }
     for (int i = 0; i < WF_SLOTS; i++)
         if (s_wf[i].key == key) shown = &s_wf[i];
     if (shown) {
@@ -7852,8 +7865,11 @@ static void wf_note_display_start(uint32_t x, uint32_t y) {
     if (shown) shown->n = 0;
 }
 
+static uint16_t s_wf_edge_flags = 0;      /* flags of the edges being recorded */
+
 static void wf_edge(WireSlot *sl, int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
     if (sl->n >= WF_MAX_EDGES) return;
+    sl->e[sl->n].flags = s_wf_edge_flags;
     sl->e[sl->n].x0 = (int16_t)(x0 + draw_offset_x);
     sl->e[sl->n].y0 = (int16_t)(y0 + draw_offset_y);
     sl->e[sl->n].x1 = (int16_t)(x1 + draw_offset_x);
@@ -8018,11 +8034,14 @@ static void gp0_dispatch_command(uint8_t opcode) {
             const uint32_t id = pick_poly_id(opcode);
             pick_test_polygon(opcode, id);
             if (s_pick_nsel && id != 0xFFFFFFFFu && pick_find(id) >= 0) {
+                s_wf_edge_flags = GPU_WIRE_PICKED;
                 wf_record_polygon(opcode);     /* outline only, not filled */
+                s_wf_edge_flags = 0;
                 return;
             }
         }
-        if (s_wireframe) wf_record_polygon(opcode);   /* then drawn as usual */
+        if (s_wireframe || s_wf_capture)
+            wf_record_polygon(opcode);                 /* then drawn as usual */
     }
     switch (opcode) {
         case 0x00:

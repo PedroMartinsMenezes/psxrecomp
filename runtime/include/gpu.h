@@ -115,11 +115,23 @@ void gpu_get_draw_area(GpuDrawArea* out);
  * published at each GP1(05h) swap; the OpenGL present draws it as thin lines
  * over the game image. Polygons are still drawn normally: guest state, VRAM
  * and timing are untouched. Host switch, not saved. */
-typedef struct { int16_t x0, y0, x1, y1; } GpuWireEdge;   /* VRAM coordinates */
+typedef struct {
+    int16_t x0, y0, x1, y1;   /* VRAM coordinates */
+    uint16_t flags;           /* GPU_WIRE_PICKED: a picker selection's outline */
+} GpuWireEdge;
+#define GPU_WIRE_PICKED 1u
 void gpu_wireframe_set(int enabled);
 int  gpu_wireframe_enabled(void);
 /* The published edges (the frame on display); count, 0 when off. */
 uint32_t gpu_wireframe_edges(const GpuWireEdge** out);
+/* Edge capture for another consumer than the game window's overlay (the
+ * second view, gl_renderer_view2_*): while on, every polygon's edges are
+ * recorded and published as with the wireframe view, without the overlay
+ * drawing them over the game image. Counted: each _set(1) needs a _set(0). */
+void     gpu_wireframe_capture_set(int on);
+/* The published edges whoever asked for them (wireframe view, picker or
+ * capture); 0 when nobody did. */
+uint32_t gpu_wireframe_edges_all(const GpuWireEdge** out);
 /* Polygon picker (host only, frames that are thrown away: the active pause).
  * While on, the polygon (GP0 0x20-0x3F packet, known by an identity that
  * survives camera moves and packet reallocation: the title's id function,

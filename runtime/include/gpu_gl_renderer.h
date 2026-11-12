@@ -341,6 +341,29 @@ void gl_renderer_set_depth_view(int on);
  * display pixels of the game image under it (letterbox of the last
  * present). Returns 0 outside the image or before any present. */
 int  gl_renderer_window_to_display(float fx, float fy, float* dx, float* dy);
+/* Second view (host only, OpenGL): a second window, opened beside the game
+ * window and presented with it, in which a drawer renders the same frame its
+ * own way -- the seat of an alternative renderer (remastered graphics) that
+ * runs the same game. The built-in drawer shows the frame's polygon edges
+ * (gpu_wireframe_capture_set) as white lines at 25% over black.
+ *   _set(1/0): request the window open / closed (any thread). The window is
+ *     created and destroyed by the event thread in _pump(), called from the
+ *     host event loop; the drawer runs on the GL thread at each present with
+ *     the view's own context current (shared with the game's: textures and
+ *     buffers are visible, VAOs / FBOs are not), its window bound as the
+ *     draw framebuffer and a full-window viewport, size ww x wh in pixels.
+ *   _set_drawer(NULL, NULL) restores the built-in drawer.
+ *   _window_id: the SDL window id of the view (0 while closed), so the event
+ *     loop can route its close button and keep its input from the game's. */
+typedef void (*GlView2DrawFn)(int ww, int wh, void* user);
+void     gl_renderer_view2_set(int on);
+int      gl_renderer_view2_enabled(void);
+void     gl_renderer_view2_set_drawer(GlView2DrawFn fn, void* user);
+void     gl_renderer_view2_pump(void);
+uint32_t gl_renderer_view2_window_id(void);
+/* The letterboxed game image inside a ww x wh window (GL rows from the
+ * bottom), the rect the game's present and the second view use. */
+void     gl_renderer_letterbox(int ww, int wh, int* x, int* y, int* w, int* h);
 /* Host scene (host-only debug view): world-space triangles drawn over the
  * presented image with their own depth buffer, from a world -> clip matrix
  * (column-major, 4 columns) the caller updates each frame. Batches draw

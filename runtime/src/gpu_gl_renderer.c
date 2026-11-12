@@ -10865,18 +10865,25 @@ static void gl_draw_wireframe_overlay(int ww, int wh) {
         s_wf_verts = nv;
         s_wf_cap = (size_t)n * 4u;
     }
+    uint32_t m = 0;
     {
-        /* VRAM pixel centres -> NDC inside the letterbox viewport. */
+        /* VRAM pixel centres -> NDC inside the letterbox viewport. Without
+         * the wireframe view only the picker's outlines are ours: the list
+         * may also hold every edge for the second view. */
+        const int all = gpu_wireframe_enabled();
         const float sx = 2.0f / (float)di.width, sy = 2.0f / (float)di.height;
         const float ox = (float)di.display_x, oy = (float)di.display_y;
         float *v = s_wf_verts;
         for (uint32_t i = 0; i < n; i++) {
+            if (!all && !(e[i].flags & GPU_WIRE_PICKED)) continue;
             *v++ = ((float)e[i].x0 + 0.5f - ox) * sx - 1.0f;
             *v++ = 1.0f - ((float)e[i].y0 + 0.5f - oy) * sy;
             *v++ = ((float)e[i].x1 + 0.5f - ox) * sx - 1.0f;
             *v++ = 1.0f - ((float)e[i].y1 + 0.5f - oy) * sy;
+            m++;
         }
     }
+    if (!m) return;
     letterbox_rect(ww, wh, &lx, &ly, &lw, &lh);
     p_glBindFramebuffer(PSXGL_DRAW_FRAMEBUFFER, 0);
     glDisable(GL_SCISSOR_TEST);
@@ -10895,14 +10902,243 @@ static void gl_draw_wireframe_overlay(int ww, int wh) {
     p_glUniform4f(s_wf_uColor, 1.0f, 1.0f, 1.0f, gpu_wireframe_enabled() ? 0.5f : 1.0f);
     p_glBindVertexArray(s_wf_vao);
     p_glBindBuffer(PSXGL_ARRAY_BUFFER, s_wf_vbo);
-    p_glBufferData(PSXGL_ARRAY_BUFFER, (GLsizeiptr)((size_t)n * 4u * sizeof(float)),
+    p_glBufferData(PSXGL_ARRAY_BUFFER, (GLsizeiptr)((size_t)m * 4u * sizeof(float)),
                    s_wf_verts, PSXGL_STREAM_DRAW);
+    glDrawArrays(GL_LINES, 0, (GLsizei)(m * 2u));
+    p_glBindVertexArray(0);
+    p_glBindBuffer(PSXGL_ARRAY_BUFFER, 0);
+    p_glUseProgram(0);
+    glDisable(GL_BLEND);
+    glViewport(0, 0, ww, wh);
+}
+
+void gl_renderer_letterbox(int ww, int wh, int *x, int *y, int *w, int *h) {
+    letterbox_rect(ww, wh, x, y, w, h);
+}
+
+/* ---- Second view (gl_renderer_view2_*) ---------------------------------
+ * A second window beside the game's, presented with it: the seat of an
+ * alternative renderer of the same frame. Its own GL context, shared with
+ * the game's (textures and buffers are common; VAOs and FBOs are not), so
+ * its drawing never touches the game context's state; swap interval 0, so
+ * its swap never paces the game. The window is made and unmade on the event
+ * thread (_pump); the GL thread creates the context on first use and draws
+ * at each present, then makes the game's context current again. */
+static SDL_Window   *volatile s_v2_win = NULL;   /* set by the event thread */
+static SDL_GLContext s_v2_ctx = NULL;           /* GL thread               */
+static SDL_Window   *s_v2_ctx_win = NULL;       /* window it was made for  */
+static volatile int  s_v2_want = 0;             /* requested open          */
+static volatile int  s_v2_dead = 0;             /* GL thread: context gone */
+static GlView2DrawFn s_v2_fn = NULL;
+static void         *s_v2_user = NULL;
+static GLuint s_v2_prog = 0, s_v2_vao = 0, s_v2_vbo = 0;
+static GLint  s_v2_uColor = -1;
+static float *s_v2_verts = NULL;
+static size_t s_v2_cap = 0;
+
+void gl_renderer_view2_set(int on) { s_v2_want = on ? 1 : 0; }
+int  gl_renderer_view2_enabled(void) { return s_v2_want; }
+void gl_renderer_view2_set_drawer(GlView2DrawFn fn, void *user) {
+    s_v2_fn = fn;
+    s_v2_user = user;
+}
+uint32_t gl_renderer_view2_window_id(void) {
+    SDL_Window *w = s_v2_win;
+    return w ? (uint32_t)SDL_GetWindowID(w) : 0u;
+}
+
+/* Event thread: open the window beside the game's, or close it once the GL
+ * thread has let go of its context. */
+void gl_renderer_view2_pump(void) {
+    if (s_v2_want && !s_v2_win && s_win) {
+        int x = 0, y = 0, w = 0, h = 0;
+        SDL_GetWindowPosition(s_win, &x, &y);
+        SDL_GetWindowSize(s_win, &w, &h);
+        SDL_Window *v = SDL_CreateWindow("PSXRecomp - second view",
+                                         SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED,
+                                         w > 0 ? w : 640, h > 0 ? h : 480,
+                                         SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE);
+        if (!v) {
+            fprintf(stdout, "psxrecomp: second view: window failed (%s)\n", SDL_GetError());
+            s_v2_want = 0;
+            return;
+        }
+        {
+            /* Side by side on the game window's display: centred as a pair
+             * when both fit, else both shrunk (same aspect) to halves. */
+            SDL_Rect ub = { 0, 0, 0, 0 };
+            int have = 0;
+            const int gap = 8;
+#if defined(PSX_SDL3)   /* psx_sdl.h's wrapper: 0 = success, as SDL2 */
+            const SDL_DisplayID d = SDL_GetDisplayForWindow(s_win);
+            have = d && SDL_GetDisplayUsableBounds(d, &ub) == 0;
+#else
+            const int d = SDL_GetWindowDisplayIndex(s_win);
+            have = d >= 0 && SDL_GetDisplayUsableBounds(d, &ub) == 0;
+#endif
+            int nx = x + w + gap, ny = y;
+            if (have && ub.w > 0 && w > 0 && h > 0) {
+                int bl = 0, bt = 0, br = 0, bb = 0;   /* title bar and borders */
+                SDL_GetWindowBordersSize(s_win, &bt, &bl, &bb, &br);
+                const int fw = w + bl + br, fh = h + bt + bb;
+                int cw = w, chh = h;
+                if (2 * fw + gap > ub.w) {
+                    cw = (ub.w - gap) / 2 - bl - br;
+                    chh = (int)((long long)h * cw / w);
+                    if (chh + bt + bb > ub.h) {
+                        chh = ub.h - bt - bb;
+                        cw = (int)((long long)w * chh / h);
+                    }
+                    SDL_SetWindowSize(s_win, cw, chh);
+                    SDL_SetWindowSize(v, cw, chh);
+                }
+                const int pw = 2 * (cw + bl + br) + gap;
+                const int left = ub.x + (ub.w - pw) / 2;
+                ny = y;
+                if (ny - bt < ub.y || ny + chh + bb > ub.y + ub.h) ny = ub.y + bt;
+                SDL_SetWindowPosition(s_win, left + bl, ny);
+                nx = left + (cw + bl + br) + gap + bl;
+            }
+            SDL_SetWindowPosition(v, nx, ny);
+        }
+        gpu_wireframe_capture_set(1);
+        s_v2_dead = 0;
+        s_v2_win = v;
+        SDL_RaiseWindow(s_win);                /* keep the keyboard on the game */
+    } else if (!s_v2_want && s_v2_win && s_v2_dead) {   /* GL thread let go */
+        SDL_Window *v = s_v2_win;
+        s_v2_win = NULL;
+        gpu_wireframe_capture_set(0);
+        SDL_DestroyWindow(v);
+    }
+}
+
+static void gl_view2_forget(void) {               /* view context current */
+    if (s_v2_vbo) p_glDeleteBuffers(1, &s_v2_vbo);
+    if (s_v2_vao) p_glDeleteVertexArrays(1, &s_v2_vao);
+    if (s_v2_prog) p_glDeleteProgram(s_v2_prog);
+    s_v2_prog = s_v2_vao = s_v2_vbo = 0;
+    s_v2_uColor = -1;
+}
+
+/* The built-in drawer: the frame's edges, white at 25% over black. */
+static void gl_view2_draw_wireframe(int ww, int wh, void *user) {
+    const GpuWireEdge *e = NULL;
+    const uint32_t n = gpu_wireframe_edges_all(&e);
+    GpuDisplayInfo di;
+    int lx, ly, lw, lh;
+    (void)user;
+    glClearColor(0.f, 0.f, 0.f, 1.f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    if (!n || !e) return;
+    gpu_get_display_info(&di);
+    if (di.width == 0 || di.height == 0) return;
+    if (!s_v2_prog) {
+        static const char *vs =
+            "#version 330\n"
+            "layout(location = 0) in vec2 aPos;\n"
+            "void main() { gl_Position = vec4(aPos, 0.0, 1.0); }\n";
+        static const char *fs =
+            "#version 330\n"
+            "uniform vec4 uColor;\n"
+            "out vec4 oColor;\n"
+            "void main() { oColor = uColor; }\n";
+        s_v2_prog = build_program(vs, fs);
+        if (!s_v2_prog) return;
+        s_v2_uColor = p_glGetUniformLocation(s_v2_prog, "uColor");
+        p_glGenVertexArrays(1, &s_v2_vao);
+        p_glGenBuffers(1, &s_v2_vbo);
+        p_glBindVertexArray(s_v2_vao);
+        p_glBindBuffer(PSXGL_ARRAY_BUFFER, s_v2_vbo);
+        p_glEnableVertexAttribArray(0);
+        p_glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 2 * sizeof(float), (void *)0);
+        p_glBindVertexArray(0);
+    }
+    if (s_v2_cap < (size_t)n * 4u) {
+        float *nv = (float *)realloc(s_v2_verts, (size_t)n * 4u * sizeof(float));
+        if (!nv) return;
+        s_v2_verts = nv;
+        s_v2_cap = (size_t)n * 4u;
+    }
+    {
+        const float sx = 2.0f / (float)di.width, sy = 2.0f / (float)di.height;
+        const float ox = (float)di.display_x, oy = (float)di.display_y;
+        float *v = s_v2_verts;
+        for (uint32_t i = 0; i < n; i++) {
+            *v++ = ((float)e[i].x0 + 0.5f - ox) * sx - 1.0f;
+            *v++ = 1.0f - ((float)e[i].y0 + 0.5f - oy) * sy;
+            *v++ = ((float)e[i].x1 + 0.5f - ox) * sx - 1.0f;
+            *v++ = 1.0f - ((float)e[i].y1 + 0.5f - oy) * sy;
+        }
+    }
+    letterbox_rect(ww, wh, &lx, &ly, &lw, &lh);
+    glEnable(GL_BLEND);                          /* 25%: lines over lines add up */
+    p_glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+    glViewport(lx, ly, lw, lh);
+    glLineWidth(1.0f);
+    p_glUseProgram(s_v2_prog);
+    p_glUniform4f(s_v2_uColor, 1.0f, 1.0f, 1.0f, 0.25f);
+    p_glBindVertexArray(s_v2_vao);
+    p_glBindBuffer(PSXGL_ARRAY_BUFFER, s_v2_vbo);
+    p_glBufferData(PSXGL_ARRAY_BUFFER, (GLsizeiptr)((size_t)n * 4u * sizeof(float)),
+                   s_v2_verts, PSXGL_STREAM_DRAW);
     glDrawArrays(GL_LINES, 0, (GLsizei)(n * 2u));
     p_glBindVertexArray(0);
     p_glBindBuffer(PSXGL_ARRAY_BUFFER, 0);
     p_glUseProgram(0);
     glDisable(GL_BLEND);
     glViewport(0, 0, ww, wh);
+}
+
+/* GL thread, game context current: draw and swap the second view. */
+static void gl_view2_present(void) {
+    SDL_Window *v = s_v2_win;
+    SDL_Window *cur_win = SDL_GL_GetCurrentWindow();
+    SDL_GLContext cur_ctx = SDL_GL_GetCurrentContext();
+    if (!s_ctx || !cur_ctx) return;
+    if (s_v2_ctx && (!s_v2_want || v != s_v2_ctx_win)) {
+        /* Closing (or a new window): let go of the context first. */
+        if (s_v2_ctx_win && SDL_GL_MakeCurrent(s_v2_ctx_win, s_v2_ctx) == 0) gl_view2_forget();
+        SDL_GL_MakeCurrent(cur_win, cur_ctx);
+        SDL_GL_DeleteContext(s_v2_ctx);
+        s_v2_ctx = NULL;
+        s_v2_ctx_win = NULL;
+        s_v2_dead = 1;
+    }
+    if (!s_v2_want) { s_v2_dead = 1; return; }   /* the window may go */
+    if (!v) return;
+    if (!s_v2_ctx) {
+        SDL_GL_SetAttribute(SDL_GL_SHARE_WITH_CURRENT_CONTEXT, 1);
+        s_v2_ctx = SDL_GL_CreateContext(v);
+        SDL_GL_SetAttribute(SDL_GL_SHARE_WITH_CURRENT_CONTEXT, 0);
+        if (!s_v2_ctx) {
+            fprintf(stdout, "psxrecomp: second view: context failed (%s)\n", SDL_GetError());
+            SDL_GL_MakeCurrent(cur_win, cur_ctx);
+            s_v2_want = 0;
+            return;
+        }
+        s_v2_ctx_win = v;
+        SDL_GL_SetSwapInterval(0);               /* never pace the game */
+    } else if (SDL_GL_MakeCurrent(v, s_v2_ctx) != 0) {
+        SDL_GL_MakeCurrent(cur_win, cur_ctx);
+        return;
+    }
+    {
+        int ww = 0, wh = 0;
+        SDL_GL_GetDrawableSize(v, &ww, &wh);
+        if (ww > 0 && wh > 0) {
+            p_glBindFramebuffer_raw(PSXGL_FRAMEBUFFER, 0);
+            glDisable(GL_SCISSOR_TEST);
+            glDisable(GL_STENCIL_TEST);
+            glDisable(GL_DEPTH_TEST);
+            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            glViewport(0, 0, ww, wh);
+            if (s_v2_fn) s_v2_fn(ww, wh, s_v2_user);
+            else gl_view2_draw_wireframe(ww, wh, NULL);
+            SDL_GL_SwapWindow(v);
+        }
+    }
+    SDL_GL_MakeCurrent(cur_win, cur_ctx);
 }
 
 static void gl_swap_now(int generated);
@@ -10955,6 +11191,7 @@ static void gl_swap_with_osd(void) {
             psx_host_hud_draw(ww, wh);
             psx_host_overlay_draw(ww, wh);
         }
+        gl_view2_present();                      /* the second window */
     }
     if (!rth_replaying()) host_osd_present_done();   /* replay: done at record */
     /* present_shot (GL backend): the default framebuffer now holds the composed

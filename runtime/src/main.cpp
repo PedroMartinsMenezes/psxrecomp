@@ -9246,9 +9246,39 @@ static void recover_disconnected_controllers() {
     }
 }
 
+/* Second view window (gl_renderer_view2_*): its close button closes only
+ * it, the game window's ends the program (with two windows SDL sends
+ * SDL_QUIT only when the last one closes), and its mouse is not the
+ * game's. 1 = the event is handled here. */
+static bool view2_route_event(const SDL_Event &ev) {
+    const Uint32 v2 = gl_renderer_view2_window_id();
+#if defined(PSX_SDL3)
+    if (ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
+#else
+    if (ev.type == SDL_WINDOWEVENT && ev.window.event == SDL_WINDOWEVENT_CLOSE) {
+#endif
+        if (v2 && ev.window.windowID == v2) { gl_renderer_view2_set(0); return true; }
+        if (v2) {                              /* the game window, with a second view */
+            SDL_Event q;
+            SDL_zero(q);
+            q.type = SDL_QUIT;
+            SDL_PushEvent(&q);
+            return true;
+        }
+        return false;
+    }
+    if (!v2) return false;
+    if (ev.type == SDL_MOUSEMOTION) return ev.motion.windowID == v2;
+    if (ev.type == SDL_MOUSEBUTTONDOWN || ev.type == SDL_MOUSEBUTTONUP) return ev.button.windowID == v2;
+    if (ev.type == SDL_MOUSEWHEEL) return ev.wheel.windowID == v2;
+    return false;
+}
+
 static bool drain_host_events() {
     SDL_Event ev;
+    gl_renderer_view2_pump();
     while (SDL_PollEvent(&ev)) {
+        if (view2_route_event(ev)) continue;
         if (psx_local_mouse_event(ev)) continue;
         /* In-game overlay provider sees events first (host_overlay.h P3). */
         if (psx_host_input_sink_dispatch(&ev)) continue;
