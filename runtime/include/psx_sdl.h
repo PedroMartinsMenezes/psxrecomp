@@ -182,6 +182,8 @@ static inline int psx_sdl_display_pixel_height(SDL_Window *window)
 extern "C" {
 #endif
 const unsigned char *psx_debug_injected_keys(void);
+/* host_overlay.h: a title's text field has the keyboard (typing a name). */
+int psx_host_text_capture_active(void);
 #ifdef __cplusplus
 }
 #endif
@@ -192,7 +194,14 @@ static inline const Uint8 *psx_sdl_get_keyboard_state(int *count)
     const bool *real = SDL_GetKeyboardState(&n);
     const unsigned char *inj = psx_debug_injected_keys();
     static Uint8 merged[SDL_SCANCODE_COUNT];
+    static const Uint8 released[SDL_SCANCODE_COUNT];
     if (count) *count = n;
+    /* While text is typed, every polled key reads released: the letters go
+     * to the text field, not to hotkeys, mods or the keyboard pad. */
+    if (psx_host_text_capture_active()) {
+        if (count) *count = SDL_SCANCODE_COUNT;
+        return released;
+    }
     if (!inj) return (const Uint8 *)(const void *)real;
     for (int i = 0; i < SDL_SCANCODE_COUNT; i++)
         merged[i] = (Uint8)(((i < n && real && real[i]) || inj[i]) ? 1 : 0);

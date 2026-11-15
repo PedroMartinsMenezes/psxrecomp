@@ -202,6 +202,18 @@ int func_override_add_package_scoped(const char *id, uint32_t addr, FuncOverride
  * calls. Save/load and rewind must defer until this returns to zero. */
 int func_override_active(void);
 
+/* Call observer: a host tool consulted on every hooked dispatch, before the
+ * overrides (a debug view's call recorder and per-call skip switch). It sees
+ * the call as the guest makes it ($ra = return site, $sp = the caller's).
+ * Return 1 to skip the call: the guest resumes at $ra as if the function had
+ * returned at once ($v0 and memory untouched, no cycles charged); 0 to let it
+ * run (override or original). Not consulted for func_override_call_original's
+ * re-dispatch. One observer; NULL removes it, and the hook goes back to NULL
+ * when no override is registered either. Player-toggled, no hardware analog:
+ * leave it NULL for replays that must match. Emulation thread. */
+typedef int (*FuncOverrideObserver)(struct CPUState *cpu, uint32_t phys);
+void func_override_set_observer(FuncOverrideObserver fn);
+
 /* Install the dispatcher hook. Call once at startup AFTER registering (the
  * mod runtime calls it again after arming package-gated overrides — safe).
  * Cheap with nothing registered — it leaves the hook NULL, so dispatch is

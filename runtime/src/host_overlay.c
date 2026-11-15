@@ -157,9 +157,23 @@ void psx_host_set_input_sink(PsxHostInputSinkFn fn, void *ctx) {
     s_sink_ctx = ctx;
 }
 
-int psx_host_input_sink_dispatch(const void *event) {
-    return (s_sink_fn && event) ? (s_sink_fn(event, s_sink_ctx) != 0) : 0;
+static PsxHostInputSinkFn s_title_sink_fn = NULL;
+static void *s_title_sink_ctx = NULL;
+
+void psx_host_set_title_input_sink(PsxHostInputSinkFn fn, void *ctx) {
+    s_title_sink_fn = fn;
+    s_title_sink_ctx = ctx;
 }
+
+int psx_host_input_sink_dispatch(const void *event) {
+    if (!event) return 0;
+    if (s_title_sink_fn && s_title_sink_fn(event, s_title_sink_ctx)) return 1;
+    return s_sink_fn ? (s_sink_fn(event, s_sink_ctx) != 0) : 0;
+}
+
+static volatile int s_text_capture = 0;
+void psx_host_set_text_capture(int on) { s_text_capture = on ? 1 : 0; }
+int psx_host_text_capture_active(void) { return s_text_capture; }
 
 void psx_host_set_ui_capture(int on) { s_ui_capture = on ? 1 : 0; }
 int psx_host_ui_capture_active(void) { return s_ui_capture; }

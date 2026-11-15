@@ -149,8 +149,14 @@ int func_override_active(void) { return s_active_phys != 0; }
  * for this address — must stay cheap. A linear scan over a handful of
  * entries beats a hash for realistic counts and keeps the code honest;
  * revisit if a game ever registers hundreds. */
+static FuncOverrideObserver s_observer = NULL;
+
 static int hook(CPUState *cpu, uint32_t phys)
 {
+    /* The observer sees each guest call once: not the original that
+     * func_override_call_original re-dispatches. */
+    if (s_observer && s_bypass_phys != phys && s_observer(cpu, phys))
+        return 1;
     for (int i = 0; i < s_count; i++) {
         Entry *e = &s_entries[i];
         if (e->phys != phys) continue;
@@ -234,7 +240,13 @@ void func_override_install(void)
     /* Leave the hook NULL when empty: dispatch then matches a build without
      * the tier exactly, which keeps "overrides cost nothing" literally
      * true. */
-    g_psx_func_override_hook = (s_count > 0) ? hook : NULL;
+    g_psx_func_override_hook = (s_count > 0 || s_observer) ? hook : NULL;
+}
+
+void func_override_set_observer(FuncOverrideObserver fn)
+{
+    s_observer = fn;
+    func_override_install();
 }
 
 int func_override_reset_package_armed(void)

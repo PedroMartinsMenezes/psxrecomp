@@ -9246,19 +9246,21 @@ static void recover_disconnected_controllers() {
     }
 }
 
-/* Second view window (gl_renderer_view2_*): its close button closes only
- * it, the game window's ends the program (with two windows SDL sends
+/* Second view and tool windows (gl_renderer_view2_* / _toolwin_*): their
+ * close buttons close only them, the game window's ends the program (with two windows SDL sends
  * SDL_QUIT only when the last one closes), and its mouse is not the
  * game's. 1 = the event is handled here. */
 static bool view2_route_event(const SDL_Event &ev) {
     const Uint32 v2 = gl_renderer_view2_window_id();
+    const Uint32 tw = gl_renderer_toolwin_window_id();
 #if defined(PSX_SDL3)
     if (ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
 #else
     if (ev.type == SDL_WINDOWEVENT && ev.window.event == SDL_WINDOWEVENT_CLOSE) {
 #endif
         if (v2 && ev.window.windowID == v2) { gl_renderer_view2_set(0); return true; }
-        if (v2) {                              /* the game window, with a second view */
+        if (tw && ev.window.windowID == tw) { gl_renderer_toolwin_set(0); return true; }
+        if (v2 || tw) {                        /* the game window, with another one open */
             SDL_Event q;
             SDL_zero(q);
             q.type = SDL_QUIT;
@@ -9267,6 +9269,23 @@ static bool view2_route_event(const SDL_Event &ev) {
         }
         return false;
     }
+#if defined(PSX_SDL3)
+    /* The tool window's input belongs to the title's UI (the title input
+     * sink), never to the game. */
+    if (tw) {
+        Uint32 id = 0;
+        switch (ev.type) {
+        case SDL_EVENT_MOUSE_MOTION: id = ev.motion.windowID; break;
+        case SDL_EVENT_MOUSE_BUTTON_DOWN: case SDL_EVENT_MOUSE_BUTTON_UP: id = ev.button.windowID; break;
+        case SDL_EVENT_MOUSE_WHEEL: id = ev.wheel.windowID; break;
+        case SDL_EVENT_KEY_DOWN: case SDL_EVENT_KEY_UP: id = ev.key.windowID; break;
+        case SDL_EVENT_TEXT_INPUT: id = ev.text.windowID; break;
+        case SDL_EVENT_WINDOW_MOUSE_LEAVE: id = ev.window.windowID; break;
+        default: break;
+        }
+        if (id == tw) { (void)psx_host_input_sink_dispatch(&ev); return true; }
+    }
+#endif
     if (!v2) return false;
     if (ev.type == SDL_MOUSEMOTION) return ev.motion.windowID == v2;
     if (ev.type == SDL_MOUSEBUTTONDOWN || ev.type == SDL_MOUSEBUTTONUP) return ev.button.windowID == v2;
@@ -9277,6 +9296,7 @@ static bool view2_route_event(const SDL_Event &ev) {
 static bool drain_host_events() {
     SDL_Event ev;
     gl_renderer_view2_pump();
+    gl_renderer_toolwin_pump();
     while (SDL_PollEvent(&ev)) {
         if (view2_route_event(ev)) continue;
         if (psx_local_mouse_event(ev)) continue;

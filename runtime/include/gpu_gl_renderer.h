@@ -361,6 +361,21 @@ int      gl_renderer_view2_enabled(void);
 void     gl_renderer_view2_set_drawer(GlView2DrawFn fn, void* user);
 void     gl_renderer_view2_pump(void);
 uint32_t gl_renderer_view2_window_id(void);
+/* Tool window (host only, OpenGL): one more window, for a title's debug UI
+ * (e.g. a Dear ImGui panel), opened beside the game window and drawn at each
+ * present like the second view: made / unmade by the event thread in
+ * _pump(), its drawer run on the GL thread with the window's own context
+ * (shared with the game's) current, its window bound, a full-window viewport
+ * and its size in pixels. No built-in drawer (nothing is drawn without one).
+ * The event loop sends the window's input events to the title input sink
+ * (host_overlay.h) and never to the game; its close button only closes it.
+ * _set_title copies the text (any thread), applied by _pump(). */
+void     gl_renderer_toolwin_set(int on);
+int      gl_renderer_toolwin_enabled(void);
+void     gl_renderer_toolwin_set_drawer(GlView2DrawFn fn, void* user);
+void     gl_renderer_toolwin_set_title(const char* utf8);
+void     gl_renderer_toolwin_pump(void);
+uint32_t gl_renderer_toolwin_window_id(void);
 /* The letterboxed game image inside a ww x wh window (GL rows from the
  * bottom), the rect the game's present and the second view use. */
 void     gl_renderer_letterbox(int ww, int wh, int* x, int* y, int* w, int* h);

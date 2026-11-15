@@ -92,6 +92,16 @@ void psx_host_set_post_uniform(const char *name, float x, float y, float z, floa
  * `event` is an SDL_Event*. NULL unregisters. */
 typedef int (*PsxHostInputSinkFn)(const void *event, void *ctx);
 void psx_host_set_input_sink(PsxHostInputSinkFn fn, void *ctx);
+/* A title's own sink (a debug window drawn on its HUD layer), seen before the
+ * in-game menu's; same contract (main thread, non-zero consumes). NULL
+ * unregisters. */
+void psx_host_set_title_input_sink(PsxHostInputSinkFn fn, void *ctx);
+/* A title's text field has the keyboard: while on, SDL_GetKeyboardState
+ * through psx_sdl.h reads every key released, so polled hotkeys, mods and
+ * the keyboard pad ignore the typing (the field gets it from its sink's
+ * events). Any thread. */
+void psx_host_set_text_capture(int on);
+int  psx_host_text_capture_active(void);
 int  psx_host_input_sink_dispatch(const void *event);
 void psx_host_set_ui_capture(int on);
 int  psx_host_ui_capture_active(void);

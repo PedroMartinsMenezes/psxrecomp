@@ -7,6 +7,7 @@
 
 /* psx_sdl.h shim: no host_key key injection in this binary. */
 extern "C" const unsigned char *psx_debug_injected_keys(void) { return nullptr; }
+extern "C" int psx_host_text_capture_active(void) { return 0; }
 #include "frame_pacing.h"
 #include "parity_trace.h"
 #include "device_trace.h"
