@@ -9246,6 +9246,72 @@ static void recover_disconnected_controllers() {
     }
 }
 
+/* Window placement kept across runs: window_layout.ini beside the exe holds
+ * the game window's and the tool window's (gl_renderer_toolwin_*) client
+ * rects, "game=x,y,w,h" / "tool=x,y,w,h". Written when the program quits from
+ * its window, applied when each opens; a rect off every display is ignored,
+ * and the game window's is neither saved nor applied in fullscreen,
+ * maximised or minimised. */
+static std::string g_window_layout_path;
+
+static bool window_rect_visible(const int r[4]) {
+    if (r[2] < 64 || r[3] < 64) return false;
+#if defined(PSX_SDL3)
+    SDL_Rect rc = { r[0], r[1], r[2], r[3] };
+    return SDL_GetDisplayForRect(&rc) != 0;
+#else
+    return true;
+#endif
+}
+
+static void window_layout_load(SDL_Window *game, const std::string &path) {
+    g_window_layout_path = path;
+    FILE *f = std::fopen(path.c_str(), "rb");
+    if (!f) return;
+    char line[128];
+    while (std::fgets(line, sizeof line, f)) {
+        int r[4];
+        if (std::sscanf(line, "game=%d,%d,%d,%d", &r[0], &r[1], &r[2], &r[3]) == 4) {
+            const Uint64 fl = game ? (Uint64)SDL_GetWindowFlags(game) : 0;
+            if (game && window_rect_visible(r) && !(fl & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MAXIMIZED))) {
+                SDL_SetWindowSize(game, r[2], r[3]);
+                SDL_SetWindowPosition(game, r[0], r[1]);
+            }
+        } else if (std::sscanf(line, "tool=%d,%d,%d,%d", &r[0], &r[1], &r[2], &r[3]) == 4) {
+            if (window_rect_visible(r)) gl_renderer_toolwin_set_rect(r[0], r[1], r[2], r[3]);
+        }
+    }
+    std::fclose(f);
+}
+
+static void window_layout_save(void) {
+    if (g_window_layout_path.empty() || !sdl_window || g_headless) return;
+    int g[4] = { 0, 0, 0, 0 }, t[4] = { 0, 0, 0, 0 };
+    bool have_g = false;
+    /* Keep the saved game rect when the window is not in a normal state. */
+    {
+        FILE *f = std::fopen(g_window_layout_path.c_str(), "rb");
+        if (f) {
+            char line[128];
+            while (std::fgets(line, sizeof line, f))
+                if (std::sscanf(line, "game=%d,%d,%d,%d", &g[0], &g[1], &g[2], &g[3]) == 4) have_g = true;
+            std::fclose(f);
+        }
+    }
+    const Uint64 fl = (Uint64)SDL_GetWindowFlags(sdl_window);
+    if (!(fl & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MAXIMIZED | SDL_WINDOW_MINIMIZED))) {
+        SDL_GetWindowPosition(sdl_window, &g[0], &g[1]);
+        SDL_GetWindowSize(sdl_window, &g[2], &g[3]);
+        have_g = true;
+    }
+    const bool have_t = gl_renderer_toolwin_get_rect(&t[0], &t[1], &t[2], &t[3]) != 0;
+    FILE *f = std::fopen(g_window_layout_path.c_str(), "wb");
+    if (!f) return;
+    if (have_g) std::fprintf(f, "game=%d,%d,%d,%d\n", g[0], g[1], g[2], g[3]);
+    if (have_t) std::fprintf(f, "tool=%d,%d,%d,%d\n", t[0], t[1], t[2], t[3]);
+    std::fclose(f);
+}
+
 /* Second view and tool windows (gl_renderer_view2_* / _toolwin_*): their
  * close buttons close only them, the game window's ends the program (with two windows SDL sends
  * SDL_QUIT only when the last one closes), and its mouse is not the
@@ -9308,6 +9374,7 @@ static bool drain_host_events() {
                 return false;
             }
             psx_crash_trace_set_exit_origin("sdl_window_close");
+            window_layout_save();
             shutdown_runtime();
             std::exit(0);
         } else if (ev.type == SDL_CONTROLLERDEVICEADDED) {
@@ -21435,6 +21502,10 @@ session_reboot:
     s_window_fullscreen = {};
     if (psx_window_fullscreen_set(sdl_window, &s_window_fullscreen, g_fullscreen) != 0)
         std::fprintf(stderr, "Fullscreen setup failed: %s\n", SDL_GetError());
+    /* Where the windows were when the program last quit (window_layout.ini). */
+    if (!g_hidden_window && !g_headless)
+        window_layout_load(g_fullscreen ? nullptr : sdl_window,
+                           (exe_dir_from_argv(argv[0]) / "window_layout.ini").string());
 
     /* No maximise: the default size (window_size.h) leaves a third of the
      * usable height free, so the client plus title bar and borders fits on

@@ -376,6 +376,12 @@ void     gl_renderer_toolwin_set_drawer(GlView2DrawFn fn, void* user);
 void     gl_renderer_toolwin_set_title(const char* utf8);
 void     gl_renderer_toolwin_pump(void);
 uint32_t gl_renderer_toolwin_window_id(void);
+/* Placement kept across runs (main.cpp, window_layout.ini): _set_rect gives
+ * the client rect the window opens at (w <= 0: beside the game window, the
+ * default); _get_rect returns its rect now when open, else the last one it
+ * had (or the one set), 0 when there is none. Event thread. */
+void     gl_renderer_toolwin_set_rect(int x, int y, int w, int h);
+int      gl_renderer_toolwin_get_rect(int* x, int* y, int* w, int* h);
 /* The letterboxed game image inside a ww x wh window (GL rows from the
  * bottom), the rect the game's present and the second view use. */
 void     gl_renderer_letterbox(int ww, int wh, int* x, int* y, int* w, int* h);

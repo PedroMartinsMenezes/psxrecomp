@@ -11173,27 +11173,54 @@ void gl_renderer_toolwin_set_title(const char *utf8) {
     if (s_tw_title_lock) SDL_UnlockMutex(s_tw_title_lock);
 }
 
-/* Event thread: open it to the right of the game window (its height, 480
- * wide), apply the title, close it once the GL thread has let go. */
+/* The placement it opens at / last had (event thread). */
+static int s_tw_rect[4] = { 0, 0, 0, 0 };        /* x, y, w, h; w 0 = none */
+
+void gl_renderer_toolwin_set_rect(int x, int y, int w, int h) {
+    s_tw_rect[0] = x; s_tw_rect[1] = y; s_tw_rect[2] = w; s_tw_rect[3] = h;
+}
+
+int gl_renderer_toolwin_get_rect(int *x, int *y, int *w, int *h) {
+    SDL_Window *v = s_tw_win;
+    if (v) {
+        SDL_GetWindowPosition(v, &s_tw_rect[0], &s_tw_rect[1]);
+        SDL_GetWindowSize(v, &s_tw_rect[2], &s_tw_rect[3]);
+    }
+    if (s_tw_rect[2] <= 0 || s_tw_rect[3] <= 0) return 0;
+    *x = s_tw_rect[0]; *y = s_tw_rect[1]; *w = s_tw_rect[2]; *h = s_tw_rect[3];
+    return 1;
+}
+
+/* Event thread: open it where it was (gl_renderer_toolwin_set_rect), else to
+ * the right of the game window (its height, 480 wide); apply the title;
+ * close it once the GL thread has let go, keeping its rect. */
 void gl_renderer_toolwin_pump(void) {
     if (s_tw_want && !s_tw_win && s_win) {
         int x = 0, y = 0, w = 0, h = 0, bt = 0, bl = 0, bb = 0, br = 0;
+        const int placed = s_tw_rect[2] > 0 && s_tw_rect[3] > 0;
         SDL_GetWindowPosition(s_win, &x, &y);
         SDL_GetWindowSize(s_win, &w, &h);
         SDL_GetWindowBordersSize(s_win, &bt, &bl, &bb, &br);
         SDL_Window *v = SDL_CreateWindow(s_tw_title, SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED,
-                                         480, h > 0 ? h : 720, SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE);
+                                         placed ? s_tw_rect[2] : 480,
+                                         placed ? s_tw_rect[3] : (h > 0 ? h : 720),
+                                         SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE);
         if (!v) {
             fprintf(stdout, "psxrecomp: tool window failed (%s)\n", SDL_GetError());
             s_tw_want = 0;
             return;
         }
-        SDL_SetWindowPosition(v, x + w + br + 8 + bl, y);
+        if (placed) SDL_SetWindowPosition(v, s_tw_rect[0], s_tw_rect[1]);
+        else SDL_SetWindowPosition(v, x + w + br + 8 + bl, y);
         s_tw_dead = 0;
         s_tw_title_dirty = 1;
         s_tw_win = v;
     } else if (!s_tw_want && s_tw_win && s_tw_dead) {
         SDL_Window *v = s_tw_win;
+        int r[4];
+        SDL_GetWindowPosition(v, &r[0], &r[1]);
+        SDL_GetWindowSize(v, &r[2], &r[3]);
+        if (r[2] > 0 && r[3] > 0) memcpy(s_tw_rect, r, sizeof r);
         s_tw_win = NULL;
         SDL_DestroyWindow(v);
     }
