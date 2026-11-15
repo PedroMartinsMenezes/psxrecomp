@@ -7904,8 +7904,10 @@ static void wf_record_polygon(uint8_t opcode) {
 }
 
 /* ---- Polygon picker (gpu_pick_*) ------------------------------------------
- * Host-only. While on, the polygon (GP0 0x20-0x3F packet, known by its packet
- * address) under a point of the display is found per drawing buffer (the
+ * Host-only. While on, the polygon (GP0 0x20-0x3F packet) or rectangle (GP0
+ * 0x60-0x7F: sprites and tiles, most 2D such as HUD text; known like a 2D
+ * polygon, by the title's id or its packet address) under a point of the
+ * display is found per drawing buffer (the
  * last one drawn there, as the GPU paints) and published with the buffer at
  * its GP1(05h) swap, like the wireframe lists. Selected packets are not
  * filled: their edges go to the wireframe overlay instead. Changes VRAM, so
@@ -8001,18 +8003,76 @@ static int pick_in_tri(float px, float py, const int32_t *x, const int32_t *y, i
     return !(neg && pos) && (neg || pos);
 }
 
-/* The packet under the pick point? (draw-area relative, as the display). */
-static void pick_test_polygon(uint8_t opcode, uint32_t id) {
-    const int quad = (opcode & 0x08) != 0, textured = (opcode & 0x04) != 0, shaded = (opcode & 0x10) != 0;
+/* The pick slot of the buffer drawn into: known as drawn into, hit or not. */
+static int pick_slot(void) {
     const uint32_t key = (draw_area_left & 0xFFFFu) | (draw_area_top << 16);
-    int32_t vx[4], vy[4];
-    int idx = 1, slot = -1;
-    /* The buffer is known as drawn into, hit or not. */
+    int slot = -1;
     for (int i = 0; i < WF_SLOTS && slot < 0; i++)
         if (s_pick_slot_key[i] == key) slot = i;
     for (int i = 0; i < WF_SLOTS && slot < 0; i++)
         if (s_pick_slot_key[i] == 0xFFFFFFFFu) { slot = i; s_pick_slot_key[i] = key; s_pick_slot_hit[i] = 0xFFFFFFFFu; }
     if (slot < 0) { slot = 0; s_pick_slot_key[0] = key; s_pick_slot_hit[0] = 0xFFFFFFFFu; }
+    return slot;
+}
+
+/* A rectangle's (GP0 0x60-0x7F: sprites, tiles) position and size, before
+ * the draw offset. Size: variable (its own word, after the texcoord when
+ * textured), 1x1, 8x8 or 16x16. */
+static void rect_geometry(uint8_t opcode, int32_t *x, int32_t *y, int32_t *w, int32_t *h) {
+    const int textured = (opcode & 0x04) != 0, size = (opcode >> 3) & 3;
+    parse_vertex(gp0_cmd_buf[1], x, y);
+    if (size == 0) {
+        const uint32_t s = gp0_cmd_buf[textured ? 3 : 2];
+        *w = (int32_t)(s & 0x3FFu);
+        *h = (int32_t)((s >> 16) & 0x1FFu);
+    } else {
+        *w = *h = size == 1 ? 1 : size == 2 ? 8 : 16;
+    }
+}
+
+/* A rectangle's identity: the title's, else (2D, CPU-built) its packet. */
+static uint32_t pick_rect_id(void) {
+    const uint32_t addr = gp0_cmd_source_addr;
+    if (addr == 0xFFFFFFFFu) return 0xFFFFFFFFu;
+    if (s_pick_id_fn) {
+        const uint32_t id = s_pick_id_fn(addr);
+        if (id) return id;
+    }
+    return addr;
+}
+
+/* A rectangle's outline (its border pixels), recorded like a polygon's. */
+static void wf_record_rect(uint8_t opcode) {
+    WireSlot *sl = wf_slot_for((draw_area_left & 0xFFFFu) | (draw_area_top << 16));
+    int32_t x, y, w, h;
+    rect_geometry(opcode, &x, &y, &w, &h);
+    if (w <= 0 || h <= 0) return;
+    wf_edge(sl, x, y, x + w - 1, y);
+    wf_edge(sl, x + w - 1, y, x + w - 1, y + h - 1);
+    wf_edge(sl, x + w - 1, y + h - 1, x, y + h - 1);
+    wf_edge(sl, x, y + h - 1, x, y);
+}
+
+static void pick_test_rect(uint8_t opcode, uint32_t id) {
+    const int slot = pick_slot();
+    int32_t x, y, w, h;
+    if (s_pick_x < 0.0f || id == 0xFFFFFFFFu) return;
+    rect_geometry(opcode, &x, &y, &w, &h);
+    x += draw_offset_x - (int32_t)draw_area_left;
+    y += draw_offset_y - (int32_t)draw_area_top;
+    if (w <= 0 || h <= 0) return;
+    if (s_pick_x < (float)x || s_pick_x >= (float)(x + w) ||
+        s_pick_y < (float)y || s_pick_y >= (float)(y + h))
+        return;
+    s_pick_slot_hit[slot] = id;
+}
+
+/* The packet under the pick point? (draw-area relative, as the display). */
+static void pick_test_polygon(uint8_t opcode, uint32_t id) {
+    const int quad = (opcode & 0x08) != 0, textured = (opcode & 0x04) != 0, shaded = (opcode & 0x10) != 0;
+    int32_t vx[4], vy[4];
+    int idx = 1;
+    const int slot = pick_slot();
     if (s_pick_x < 0.0f || id == 0xFFFFFFFFu) return;
     for (int i = 0; i < (quad ? 4 : 3); i++) {
         if (i > 0 && shaded) idx++;
@@ -8042,6 +8102,16 @@ static void gp0_dispatch_command(uint8_t opcode) {
         }
         if (s_wireframe || s_wf_capture)
             wf_record_polygon(opcode);                 /* then drawn as usual */
+    } else if (opcode >= 0x60 && opcode <= 0x7F && s_pick_on) {
+        /* Rectangles (sprites, tiles: most 2D such as HUD text) too. */
+        const uint32_t id = pick_rect_id();
+        pick_test_rect(opcode, id);
+        if (s_pick_nsel && id != 0xFFFFFFFFu && pick_find(id) >= 0) {
+            s_wf_edge_flags = GPU_WIRE_PICKED;
+            wf_record_rect(opcode);                    /* outline only, not drawn */
+            s_wf_edge_flags = 0;
+            return;
+        }
     }
     switch (opcode) {
         case 0x00:
