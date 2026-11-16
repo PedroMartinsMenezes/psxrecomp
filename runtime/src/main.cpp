@@ -9293,6 +9293,11 @@ static void window_layout_load(SDL_Window *game, const std::string &path) {
             }
         } else if (std::sscanf(line, "tool=%d,%d,%d,%d", &r[0], &r[1], &r[2], &r[3]) == 4) {
             if (window_rect_visible(r)) gl_renderer_toolwin_set_rect(r[0], r[1], r[2], r[3]);
+        } else {
+            int i = 0;
+            if (std::sscanf(line, "tool%d=%d,%d,%d,%d", &i, &r[0], &r[1], &r[2], &r[3]) == 5 &&
+                i > 0 && i < GL_TOOLWIN_MAX && window_rect_visible(r))
+                gl_renderer_toolwin_at_set_rect(i, r[0], r[1], r[2], r[3]);
         }
     }
     std::fclose(f);
@@ -9323,6 +9328,9 @@ static void window_layout_save(void) {
     if (!f) return;
     if (have_g) std::fprintf(f, "game=%d,%d,%d,%d\n", g[0], g[1], g[2], g[3]);
     if (have_t) std::fprintf(f, "tool=%d,%d,%d,%d\n", t[0], t[1], t[2], t[3]);
+    for (int i = 1; i < GL_TOOLWIN_MAX; i++)
+        if (gl_renderer_toolwin_at_get_rect(i, &t[0], &t[1], &t[2], &t[3]))
+            std::fprintf(f, "tool%d=%d,%d,%d,%d\n", i, t[0], t[1], t[2], t[3]);
     std::fclose(f);
 }
 
@@ -9332,15 +9340,21 @@ static void window_layout_save(void) {
  * game's. 1 = the event is handled here. */
 static bool view2_route_event(const SDL_Event &ev) {
     const Uint32 v2 = gl_renderer_view2_window_id();
-    const Uint32 tw = gl_renderer_toolwin_window_id();
+    Uint32 tws[GL_TOOLWIN_MAX];
+    bool any_tw = false;
+    for (int i = 0; i < GL_TOOLWIN_MAX; i++) {
+        tws[i] = gl_renderer_toolwin_at_window_id(i);
+        if (tws[i]) any_tw = true;
+    }
 #if defined(PSX_SDL3)
     if (ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
 #else
     if (ev.type == SDL_WINDOWEVENT && ev.window.event == SDL_WINDOWEVENT_CLOSE) {
 #endif
         if (v2 && ev.window.windowID == v2) { gl_renderer_view2_set(0); return true; }
-        if (tw && ev.window.windowID == tw) { gl_renderer_toolwin_set(0); return true; }
-        if (v2 || tw) {                        /* the game window, with another one open */
+        for (int i = 0; i < GL_TOOLWIN_MAX; i++)
+            if (tws[i] && ev.window.windowID == tws[i]) { gl_renderer_toolwin_at_set(i, 0); return true; }
+        if (v2 || any_tw) {                        /* the game window, with another one open */
             SDL_Event q;
             SDL_zero(q);
             q.type = SDL_QUIT;
@@ -9352,7 +9366,7 @@ static bool view2_route_event(const SDL_Event &ev) {
 #if defined(PSX_SDL3)
     /* The tool window's input belongs to the title's UI (the title input
      * sink), never to the game. */
-    if (tw) {
+    if (any_tw) {
         Uint32 id = 0;
         switch (ev.type) {
         case SDL_EVENT_MOUSE_MOTION: id = ev.motion.windowID; break;
@@ -9363,7 +9377,8 @@ static bool view2_route_event(const SDL_Event &ev) {
         case SDL_EVENT_WINDOW_MOUSE_LEAVE: id = ev.window.windowID; break;
         default: break;
         }
-        if (id == tw) { (void)psx_host_input_sink_dispatch(&ev); return true; }
+        for (int i = 0; i < GL_TOOLWIN_MAX; i++)
+            if (id && id == tws[i]) { (void)psx_host_input_sink_dispatch(&ev); return true; }
     }
 #endif
     if (!v2) return false;

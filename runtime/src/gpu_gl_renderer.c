@@ -11141,124 +11141,150 @@ static void gl_view2_present(void) {
     SDL_GL_MakeCurrent(cur_win, cur_ctx);
 }
 
-/* ---- Tool window (gl_renderer_toolwin_*) ---------------------------------
- * The second view's mechanics for a title's debug UI: its own window and GL
- * context (shared with the game's), swap interval 0, made / unmade by the
- * event thread, drawn by the GL thread at each present. */
-static SDL_Window   *volatile s_tw_win = NULL;   /* set by the event thread */
-static SDL_GLContext s_tw_ctx = NULL;           /* GL thread               */
-static SDL_Window   *s_tw_ctx_win = NULL;
-static volatile int  s_tw_want = 0, s_tw_dead = 0;
-static GlView2DrawFn s_tw_fn = NULL;
-static void         *s_tw_user = NULL;
-static SDL_mutex    *s_tw_title_lock = NULL;
-static char          s_tw_title[160] = "PSXRecomp - tool";
-static volatile int  s_tw_title_dirty = 1;
+/* ---- Tool windows (gl_renderer_toolwin_*) --------------------------------
+ * The second view's mechanics for a title's debug UI: GL_TOOLWIN_MAX windows,
+ * each with its own GL context (shared with the game's), swap interval 0,
+ * made / unmade by the event thread, drawn by the GL thread at each present.
+ * The gl_renderer_toolwin_* functions without an index are window 0. */
+typedef struct {
+    SDL_Window   *volatile win;   /* set by the event thread */
+    SDL_GLContext ctx;            /* GL thread               */
+    SDL_Window   *ctx_win;
+    volatile int  want, dead;
+    GlView2DrawFn fn;
+    void         *user;
+    SDL_mutex    *title_lock;
+    char          title[160];
+    volatile int  title_dirty;
+    int           rect[4];        /* x, y, w, h it opens at / last had; w 0 = none */
+} GlToolWin;
+static GlToolWin s_tws[GL_TOOLWIN_MAX] = {
+    { NULL, NULL, NULL, 0, 0, NULL, NULL, NULL, "PSXRecomp - tool", 1, { 0, 0, 0, 0 } },
+    { NULL, NULL, NULL, 0, 0, NULL, NULL, NULL, "PSXRecomp - tool 2", 1, { 0, 0, 0, 0 } },
+};
 
-void gl_renderer_toolwin_set(int on) { s_tw_want = on ? 1 : 0; }
-int  gl_renderer_toolwin_enabled(void) { return s_tw_want; }
-void gl_renderer_toolwin_set_drawer(GlView2DrawFn fn, void *user) { s_tw_fn = fn; s_tw_user = user; }
-uint32_t gl_renderer_toolwin_window_id(void) {
-    SDL_Window *w = s_tw_win;
+static GlToolWin *toolwin(int i) { return (i >= 0 && i < GL_TOOLWIN_MAX) ? &s_tws[i] : NULL; }
+
+void gl_renderer_toolwin_at_set(int i, int on) { GlToolWin *t = toolwin(i); if (t) t->want = on ? 1 : 0; }
+int  gl_renderer_toolwin_at_enabled(int i) { GlToolWin *t = toolwin(i); return t ? t->want : 0; }
+void gl_renderer_toolwin_at_set_drawer(int i, GlView2DrawFn fn, void *user) {
+    GlToolWin *t = toolwin(i);
+    if (t) { t->fn = fn; t->user = user; }
+}
+uint32_t gl_renderer_toolwin_at_window_id(int i) {
+    GlToolWin *t = toolwin(i);
+    SDL_Window *w = t ? t->win : NULL;
     return w ? (uint32_t)SDL_GetWindowID(w) : 0u;
 }
-void gl_renderer_toolwin_set_title(const char *utf8) {
-    if (!utf8) return;
-    if (!s_tw_title_lock) s_tw_title_lock = SDL_CreateMutex();
-    if (s_tw_title_lock) SDL_LockMutex(s_tw_title_lock);
-    if (strcmp(s_tw_title, utf8)) {
-        snprintf(s_tw_title, sizeof s_tw_title, "%s", utf8);
-        s_tw_title_dirty = 1;
+void gl_renderer_toolwin_at_set_title(int i, const char *utf8) {
+    GlToolWin *t = toolwin(i);
+    if (!t || !utf8) return;
+    if (!t->title_lock) t->title_lock = SDL_CreateMutex();
+    if (t->title_lock) SDL_LockMutex(t->title_lock);
+    if (strcmp(t->title, utf8)) {
+        snprintf(t->title, sizeof t->title, "%s", utf8);
+        t->title_dirty = 1;
     }
-    if (s_tw_title_lock) SDL_UnlockMutex(s_tw_title_lock);
+    if (t->title_lock) SDL_UnlockMutex(t->title_lock);
 }
-
-/* The placement it opens at / last had (event thread). */
-static int s_tw_rect[4] = { 0, 0, 0, 0 };        /* x, y, w, h; w 0 = none */
-
-void gl_renderer_toolwin_set_rect(int x, int y, int w, int h) {
-    s_tw_rect[0] = x; s_tw_rect[1] = y; s_tw_rect[2] = w; s_tw_rect[3] = h;
+void gl_renderer_toolwin_at_set_rect(int i, int x, int y, int w, int h) {
+    GlToolWin *t = toolwin(i);
+    if (t) { t->rect[0] = x; t->rect[1] = y; t->rect[2] = w; t->rect[3] = h; }
 }
-
-int gl_renderer_toolwin_get_rect(int *x, int *y, int *w, int *h) {
-    SDL_Window *v = s_tw_win;
+int gl_renderer_toolwin_at_get_rect(int i, int *x, int *y, int *w, int *h) {
+    GlToolWin *t = toolwin(i);
+    SDL_Window *v;
+    if (!t) return 0;
+    v = t->win;
     if (v) {
-        SDL_GetWindowPosition(v, &s_tw_rect[0], &s_tw_rect[1]);
-        SDL_GetWindowSize(v, &s_tw_rect[2], &s_tw_rect[3]);
+        SDL_GetWindowPosition(v, &t->rect[0], &t->rect[1]);
+        SDL_GetWindowSize(v, &t->rect[2], &t->rect[3]);
     }
-    if (s_tw_rect[2] <= 0 || s_tw_rect[3] <= 0) return 0;
-    *x = s_tw_rect[0]; *y = s_tw_rect[1]; *w = s_tw_rect[2]; *h = s_tw_rect[3];
+    if (t->rect[2] <= 0 || t->rect[3] <= 0) return 0;
+    *x = t->rect[0]; *y = t->rect[1]; *w = t->rect[2]; *h = t->rect[3];
     return 1;
 }
 
-/* Event thread: open it where it was (gl_renderer_toolwin_set_rect), else to
- * the right of the game window (its height, 480 wide); apply the title;
- * close it once the GL thread has let go, keeping its rect. */
+void gl_renderer_toolwin_set(int on) { gl_renderer_toolwin_at_set(0, on); }
+int  gl_renderer_toolwin_enabled(void) { return gl_renderer_toolwin_at_enabled(0); }
+void gl_renderer_toolwin_set_drawer(GlView2DrawFn fn, void *user) { gl_renderer_toolwin_at_set_drawer(0, fn, user); }
+uint32_t gl_renderer_toolwin_window_id(void) { return gl_renderer_toolwin_at_window_id(0); }
+void gl_renderer_toolwin_set_title(const char *utf8) { gl_renderer_toolwin_at_set_title(0, utf8); }
+void gl_renderer_toolwin_set_rect(int x, int y, int w, int h) { gl_renderer_toolwin_at_set_rect(0, x, y, w, h); }
+int  gl_renderer_toolwin_get_rect(int *x, int *y, int *w, int *h) { return gl_renderer_toolwin_at_get_rect(0, x, y, w, h); }
+
+/* Event thread: open each where it was (gl_renderer_toolwin_at_set_rect),
+ * else to the right of the game window (its height, 480 wide; window i > 0
+ * 32 px further each); apply the title; close it once the GL thread has let
+ * go, keeping its rect. */
 void gl_renderer_toolwin_pump(void) {
-    if (s_tw_want && !s_tw_win && s_win) {
-        int x = 0, y = 0, w = 0, h = 0, bt = 0, bl = 0, bb = 0, br = 0;
-        const int placed = s_tw_rect[2] > 0 && s_tw_rect[3] > 0;
-        SDL_GetWindowPosition(s_win, &x, &y);
-        SDL_GetWindowSize(s_win, &w, &h);
-        SDL_GetWindowBordersSize(s_win, &bt, &bl, &bb, &br);
-        SDL_Window *v = SDL_CreateWindow(s_tw_title, SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED,
-                                         placed ? s_tw_rect[2] : 480,
-                                         placed ? s_tw_rect[3] : (h > 0 ? h : 720),
-                                         SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE);
-        if (!v) {
-            fprintf(stdout, "psxrecomp: tool window failed (%s)\n", SDL_GetError());
-            s_tw_want = 0;
-            return;
+    for (int i = 0; i < GL_TOOLWIN_MAX; i++) {
+        GlToolWin *t = &s_tws[i];
+        if (t->want && !t->win && s_win) {
+            int x = 0, y = 0, w = 0, h = 0, bt = 0, bl = 0, bb = 0, br = 0;
+            const int placed = t->rect[2] > 0 && t->rect[3] > 0;
+            SDL_GetWindowPosition(s_win, &x, &y);
+            SDL_GetWindowSize(s_win, &w, &h);
+            SDL_GetWindowBordersSize(s_win, &bt, &bl, &bb, &br);
+            SDL_Window *v = SDL_CreateWindow(t->title, SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED,
+                                             placed ? t->rect[2] : 480,
+                                             placed ? t->rect[3] : (h > 0 ? h : 720),
+                                             SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE);
+            if (!v) {
+                fprintf(stdout, "psxrecomp: tool window %d failed (%s)\n", i, SDL_GetError());
+                t->want = 0;
+                continue;
+            }
+            if (placed) SDL_SetWindowPosition(v, t->rect[0], t->rect[1]);
+            else SDL_SetWindowPosition(v, x + w + br + 8 + bl + 32 * i, y + 32 * i);
+            t->dead = 0;
+            t->title_dirty = 1;
+            t->win = v;
+        } else if (!t->want && t->win && t->dead) {
+            SDL_Window *v = t->win;
+            int r[4];
+            SDL_GetWindowPosition(v, &r[0], &r[1]);
+            SDL_GetWindowSize(v, &r[2], &r[3]);
+            if (r[2] > 0 && r[3] > 0) memcpy(t->rect, r, sizeof r);
+            t->win = NULL;
+            SDL_DestroyWindow(v);
         }
-        if (placed) SDL_SetWindowPosition(v, s_tw_rect[0], s_tw_rect[1]);
-        else SDL_SetWindowPosition(v, x + w + br + 8 + bl, y);
-        s_tw_dead = 0;
-        s_tw_title_dirty = 1;
-        s_tw_win = v;
-    } else if (!s_tw_want && s_tw_win && s_tw_dead) {
-        SDL_Window *v = s_tw_win;
-        int r[4];
-        SDL_GetWindowPosition(v, &r[0], &r[1]);
-        SDL_GetWindowSize(v, &r[2], &r[3]);
-        if (r[2] > 0 && r[3] > 0) memcpy(s_tw_rect, r, sizeof r);
-        s_tw_win = NULL;
-        SDL_DestroyWindow(v);
-    }
-    if (s_tw_win && s_tw_title_dirty) {
-        if (s_tw_title_lock) SDL_LockMutex(s_tw_title_lock);
-        s_tw_title_dirty = 0;
-        SDL_SetWindowTitle(s_tw_win, s_tw_title);
-        if (s_tw_title_lock) SDL_UnlockMutex(s_tw_title_lock);
+        if (t->win && t->title_dirty) {
+            if (t->title_lock) SDL_LockMutex(t->title_lock);
+            t->title_dirty = 0;
+            SDL_SetWindowTitle(t->win, t->title);
+            if (t->title_lock) SDL_UnlockMutex(t->title_lock);
+        }
     }
 }
 
-static void gl_toolwin_present(void) {
-    SDL_Window *v = s_tw_win;
+static void gl_toolwin_present_one(GlToolWin *t) {
+    SDL_Window *v = t->win;
     SDL_Window *cur_win = SDL_GL_GetCurrentWindow();
     SDL_GLContext cur_ctx = SDL_GL_GetCurrentContext();
     if (!s_ctx || !cur_ctx) return;
-    if (s_tw_ctx && (!s_tw_want || v != s_tw_ctx_win)) {
-        SDL_GL_DeleteContext(s_tw_ctx);          /* the drawer's objects go with it */
+    if (t->ctx && (!t->want || v != t->ctx_win)) {
+        SDL_GL_DeleteContext(t->ctx);            /* the drawer's objects go with it */
         SDL_GL_MakeCurrent(cur_win, cur_ctx);
-        s_tw_ctx = NULL;
-        s_tw_ctx_win = NULL;
-        s_tw_dead = 1;
+        t->ctx = NULL;
+        t->ctx_win = NULL;
+        t->dead = 1;
     }
-    if (!s_tw_want) { s_tw_dead = 1; return; }
+    if (!t->want) { t->dead = 1; return; }
     if (!v) return;
-    if (!s_tw_ctx) {
+    if (!t->ctx) {
         SDL_GL_SetAttribute(SDL_GL_SHARE_WITH_CURRENT_CONTEXT, 1);
-        s_tw_ctx = SDL_GL_CreateContext(v);
+        t->ctx = SDL_GL_CreateContext(v);
         SDL_GL_SetAttribute(SDL_GL_SHARE_WITH_CURRENT_CONTEXT, 0);
-        if (!s_tw_ctx) {
+        if (!t->ctx) {
             fprintf(stdout, "psxrecomp: tool window: context failed (%s)\n", SDL_GetError());
             SDL_GL_MakeCurrent(cur_win, cur_ctx);
-            s_tw_want = 0;
+            t->want = 0;
             return;
         }
-        s_tw_ctx_win = v;
+        t->ctx_win = v;
         SDL_GL_SetSwapInterval(0);               /* never pace the game */
-    } else if (SDL_GL_MakeCurrent(v, s_tw_ctx) != 0) {
+    } else if (SDL_GL_MakeCurrent(v, t->ctx) != 0) {
         SDL_GL_MakeCurrent(cur_win, cur_ctx);
         return;
     }
@@ -11274,11 +11300,15 @@ static void gl_toolwin_present(void) {
             glViewport(0, 0, ww, wh);
             glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
             glClear(GL_COLOR_BUFFER_BIT);
-            if (s_tw_fn) s_tw_fn(ww, wh, s_tw_user);
+            if (t->fn) t->fn(ww, wh, t->user);
             SDL_GL_SwapWindow(v);
         }
     }
     SDL_GL_MakeCurrent(cur_win, cur_ctx);
+}
+
+static void gl_toolwin_present(void) {
+    for (int i = 0; i < GL_TOOLWIN_MAX; i++) gl_toolwin_present_one(&s_tws[i]);
 }
 
 static void gl_swap_now(int generated);

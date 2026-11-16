@@ -382,6 +382,20 @@ uint32_t gl_renderer_toolwin_window_id(void);
  * had (or the one set), 0 when there is none. Event thread. */
 void     gl_renderer_toolwin_set_rect(int x, int y, int w, int h);
 int      gl_renderer_toolwin_get_rect(int* x, int* y, int* w, int* h);
+/* More than one tool window: GL_TOOLWIN_MAX of them, by index (0 = the one
+ * the functions above without an index drive). Each has its own window,
+ * context, drawer, title and rect; the event loop sends the input of every
+ * one to the title input sink, which tells them apart by the event's window
+ * id (_at_window_id); a close button closes only its window; _pump handles
+ * all of them. */
+#define GL_TOOLWIN_MAX 2
+void     gl_renderer_toolwin_at_set(int i, int on);
+int      gl_renderer_toolwin_at_enabled(int i);
+void     gl_renderer_toolwin_at_set_drawer(int i, GlView2DrawFn fn, void* user);
+void     gl_renderer_toolwin_at_set_title(int i, const char* utf8);
+uint32_t gl_renderer_toolwin_at_window_id(int i);
+void     gl_renderer_toolwin_at_set_rect(int i, int x, int y, int w, int h);
+int      gl_renderer_toolwin_at_get_rect(int i, int* x, int* y, int* w, int* h);
 /* The letterboxed game image inside a ww x wh window (GL rows from the
  * bottom), the rect the game's present and the second view use. */
 void     gl_renderer_letterbox(int ww, int wh, int* x, int* y, int* w, int* h);
