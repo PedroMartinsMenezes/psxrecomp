@@ -673,6 +673,13 @@ static std::mutex        s_title_mx;
 static std::string       s_title_suffix;
 static std::string       s_title_base;      /* the title before any suffix */
 static std::atomic<bool> s_title_dirty{false};
+/* The active pause is told in the title while the window is not fullscreen
+ * (fullscreen: an OSD message instead). */
+static bool              s_title_ap = false;
+
+static bool window_fullscreen(void) {
+    return sdl_window && (SDL_GetWindowFlags(sdl_window) & SDL_WINDOW_FULLSCREEN) != 0;
+}
 
 extern "C" void psx_host_set_title_suffix(const char *suffix) {
     std::lock_guard<std::mutex> lk(s_title_mx);
@@ -683,11 +690,16 @@ extern "C" void psx_host_set_title_suffix(const char *suffix) {
 }
 
 static std::string title_suffix_get(void) {
+    std::string ap = s_title_ap && !window_fullscreen() ? "[Active Pause]" : "";
     std::lock_guard<std::mutex> lk(s_title_mx);
-    return s_title_suffix;
+    if (ap.empty()) return s_title_suffix;
+    return s_title_suffix.empty() ? ap : ap + "  " + s_title_suffix;
 }
 
 static void title_suffix_apply(void) {
+    static bool shown_ap = false;            /* the tag as last applied */
+    const bool ap = s_title_ap && !window_fullscreen();
+    if (ap != shown_ap) { shown_ap = ap; s_title_dirty = true; }   /* also a fullscreen switch */
     if (!s_title_dirty || !sdl_window) return;   /* headless: no window */
     s_title_dirty = false;
     if (s_title_base.empty()) {
@@ -8855,7 +8867,8 @@ static void active_pause_toggle(void) {
         g_ap_mod_marks = false;
         active_pause_turn_reset();
         psx_sdl_audio_set_paused(sdl_audio_device, 1);
-        host_osd_push("Active pause", 1500);
+        s_title_ap = true;                   /* the title tells it in a window */
+        if (window_fullscreen()) host_osd_push("Active pause", 1500);
     } else {
         g_active_pause = false;
         g_ap_restore_after_present = false;
@@ -8866,7 +8879,8 @@ static void active_pause_toggle(void) {
         g_audio_cycle_resync = 1;
         /* The Enter that left the pause may be a pad binding too. */
         savestate_input_guard_arm();
-        host_osd_push("Active pause off", 1500);
+        s_title_ap = false;
+        if (window_fullscreen()) host_osd_push("Active pause off", 1500);
     }
 }
 
