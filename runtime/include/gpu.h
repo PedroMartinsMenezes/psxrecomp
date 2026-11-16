@@ -122,6 +122,11 @@ typedef struct {
 #define GPU_WIRE_PICKED 1u
 void gpu_wireframe_set(int enabled);
 int  gpu_wireframe_enabled(void);
+/* Host-only: textured polygons drawn in their vertex colours, without the
+ * texture; one that would be invisible (raw texture, black) is outlined in
+ * the wireframe overlay instead (gpu.c, "Texture off"). Changes VRAM. */
+void gpu_texture_off_set(int on);
+int  gpu_texture_off_enabled(void);
 /* The published edges (the frame on display); count, 0 when off. */
 uint32_t gpu_wireframe_edges(const GpuWireEdge** out);
 /* Edge capture for another consumer than the game window's overlay (the

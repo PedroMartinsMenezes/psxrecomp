@@ -7753,6 +7753,7 @@ typedef struct {
 static int s_wireframe = 0;
 static int s_wf_capture = 0;               /* other consumers (second view) */
 static int s_pick_on = 0;                  /* polygon picker (gpu_pick_*) */
+static int s_notex = 0;                    /* texture off (gpu_texture_off_set) */
 static WireSlot s_wf[WF_SLOTS];
 static GpuWireEdge s_wf_pub[WF_MAX_EDGES];
 static volatile uint32_t s_wf_pub_n = 0;
@@ -7770,7 +7771,7 @@ int  gpu_wireframe_enabled(void)    { return s_wireframe; }
 
 uint32_t gpu_wireframe_edges(const GpuWireEdge** out) {
     if (out) *out = s_wf_pub;
-    return (s_wireframe || s_pick_on) ? s_wf_pub_n : 0;
+    return (s_wireframe || s_pick_on || s_notex) ? s_wf_pub_n : 0;
 }
 
 void gpu_wireframe_capture_set(int on) {
@@ -7782,7 +7783,7 @@ void gpu_wireframe_capture_set(int on) {
 
 uint32_t gpu_wireframe_edges_all(const GpuWireEdge** out) {
     if (out) *out = s_wf_pub;
-    return (s_wireframe || s_pick_on || s_wf_capture) ? s_wf_pub_n : 0;
+    return (s_wireframe || s_pick_on || s_notex || s_wf_capture) ? s_wf_pub_n : 0;
 }
 
 static WireSlot* wf_slot_for(uint32_t key) {
@@ -7850,7 +7851,7 @@ static void wf_note_display_start(uint32_t x, uint32_t y) {
     WireSlot *shown = NULL;
     pc_note_display_start(key);
     pick_note_display_start(key);
-    if (!s_wireframe && !s_pick_on && !s_wf_capture) { s_wf_pub_n = 0; return; }
+    if (!s_wireframe && !s_pick_on && !s_notex && !s_wf_capture) { s_wf_pub_n = 0; return; }
     for (int i = 0; i < WF_SLOTS; i++)
         if (s_wf[i].key == key) shown = &s_wf[i];
     if (shown) {
@@ -8087,6 +8088,77 @@ static void pick_test_polygon(uint8_t opcode, uint32_t id) {
     s_pick_slot_hit[slot] = id;
 }
 
+/* ---- Texture off (gpu_texture_off_set) -------------------------------------
+ * Host-only view. While on, textured polygons (GP0 0x24-0x27, 0x2C-0x2F,
+ * 0x34-0x37, 0x3C-0x3F) are drawn without their texture: flat or gouraud in
+ * their own vertex colours, doubled (a texel is modulated by colour / 0x80,
+ * so 0x80 shows the texture unchanged: here a white surface), with the
+ * packet's texpage still latched and the same precise (PGXP) vertices. A
+ * polygon that would come out invisible -- raw texture (its colour is not
+ * used) or black in every vertex -- is not filled; its outline goes to the
+ * wireframe overlay (GPU_WIRE_PICKED edges). Rectangles (sprites, the 2D
+ * HUD) keep their texture. Changes VRAM: not for replays that are compared. */
+void gpu_texture_off_set(int on) { s_notex = on ? 1 : 0; }
+int  gpu_texture_off_enabled(void) { return s_notex; }
+
+static uint32_t notex_colour(uint32_t c24) {
+    uint32_t out = 0;
+    for (int sh = 0; sh < 24; sh += 8) {
+        const uint32_t ch = ((c24 >> sh) & 0xFFu) * 2u;
+        out |= (ch > 0xFFu ? 0xFFu : ch) << sh;
+    }
+    return out;
+}
+
+static void notex_polygon(uint8_t opcode) {
+    /* Words: [C0] V0 UV0+clut [C1] V1 UV1+tpage [C2] V2 UV2 [[C3] V3 UV3]. */
+    const int quad = (opcode & 0x08) != 0, shaded = (opcode & 0x10) != 0;
+    const int n = quad ? 4 : 3, stride = shaded ? 3 : 2;
+    int idx[4];
+    uint32_t col[4];
+    int32_t vx[4], vy[4];
+    int black = 1;
+    for (int i = 0; i < n; i++) {
+        idx[i] = 1 + i * stride;
+        col[i] = (shaded ? gp0_cmd_buf[i * 3] : gp0_cmd_buf[0]) & 0xFFFFFFu;
+        if (col[i]) black = 0;
+        parse_vertex(gp0_cmd_buf[idx[i]], &vx[i], &vy[i]);
+    }
+    set_tpage_from_poly((uint16_t)(gp0_cmd_buf[shaded ? 5 : 4] >> 16));
+    if ((opcode & 0x01) || black) {
+        s_wf_edge_flags = GPU_WIRE_PICKED;
+        wf_record_polygon(opcode);             /* outline only, not filled */
+        s_wf_edge_flags = 0;
+        return;
+    }
+    const int semi = (opcode >> 1) & 1;
+    static const int k_tris[2][3] = { { 0, 1, 2 }, { 2, 1, 3 } };   /* GPU order */
+    for (int t = 0; t < (quad ? 2 : 1); t++) {
+        const int *k = k_tris[t];
+        int32_t tx[3], ty[3];
+        uint16_t c[3];
+        for (int j = 0; j < 3; j++) {
+            tx[j] = vx[k[j]];
+            ty[j] = vy[k[j]];
+            c[j] = rgb888_to_rgb555(notex_colour(col[k[j]]));
+        }
+        if (gpu_triangle_rejected(tx, ty, 0, 1, 2)) continue;
+        ws_auto_ui_transform_part(tx, ty, 3);
+        ws_nw_hud_shift_vertices(tx, 3);
+        for (int j = 0; j < 3; j++) {
+            tx[j] += draw_offset_x;
+            ty[j] += draw_offset_y;
+        }
+        if (draw_area_out_bbox(tx, ty, 3)) continue;
+        gr_set_semi_transparency(semi, (int)semi_transparency);
+        prepare_precise_triangle(idx[k[0]], idx[k[1]], idx[k[2]], tx, ty);
+        if (shaded)
+            gr_draw_gouraud_triangle(tx[0], ty[0], c[0], tx[1], ty[1], c[1], tx[2], ty[2], c[2]);
+        else
+            gr_draw_flat_triangle(tx[0], ty[0], tx[1], ty[1], tx[2], ty[2], c[0]);
+    }
+}
+
 static void gp0_dispatch_command(uint8_t opcode) {
     if (opcode >= 0x20 && opcode <= 0x3F) {
         pc_count_polygon(opcode);
@@ -8102,6 +8174,10 @@ static void gp0_dispatch_command(uint8_t opcode) {
         }
         if (s_wireframe || s_wf_capture)
             wf_record_polygon(opcode);                 /* then drawn as usual */
+        if (s_notex && (opcode & 0x04)) {
+            notex_polygon(opcode);                     /* without its texture */
+            return;
+        }
     } else if (opcode >= 0x60 && opcode <= 0x7F && s_pick_on) {
         /* Rectangles (sprites, tiles: most 2D such as HUD text) too. */
         const uint32_t id = pick_rect_id();
