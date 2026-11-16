@@ -127,6 +127,10 @@ int  gpu_wireframe_enabled(void);
  * the wireframe overlay instead (gpu.c, "Texture off"). Changes VRAM. */
 void gpu_texture_off_set(int on);
 int  gpu_texture_off_enabled(void);
+/* Host-only: every polygon's vertex colours replaced by the neutral 0x808080
+ * (textures unmodulated, untextured polygons grey; gpu.c). Changes VRAM. */
+void gpu_vertex_color_off_set(int on);
+int  gpu_vertex_color_off_enabled(void);
 /* The published edges (the frame on display); count, 0 when off. */
 uint32_t gpu_wireframe_edges(const GpuWireEdge** out);
 /* Edge capture for another consumer than the game window's overlay (the

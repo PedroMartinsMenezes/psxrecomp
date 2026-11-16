@@ -7754,6 +7754,7 @@ static int s_wireframe = 0;
 static int s_wf_capture = 0;               /* other consumers (second view) */
 static int s_pick_on = 0;                  /* polygon picker (gpu_pick_*) */
 static int s_notex = 0;                    /* texture off (gpu_texture_off_set) */
+static int s_nocolor = 0;                  /* vertex colour off (gpu_vertex_color_off_set) */
 static WireSlot s_wf[WF_SLOTS];
 static GpuWireEdge s_wf_pub[WF_MAX_EDGES];
 static volatile uint32_t s_wf_pub_n = 0;
@@ -8101,6 +8102,23 @@ static void pick_test_polygon(uint8_t opcode, uint32_t id) {
 void gpu_texture_off_set(int on) { s_notex = on ? 1 : 0; }
 int  gpu_texture_off_enabled(void) { return s_notex; }
 
+/* ---- Vertex colour off (gpu_vertex_color_off_set) --------------------------
+ * Host-only view. While on, every polygon (GP0 0x20-0x3F) has its vertex
+ * colours replaced by the neutral 0x808080 before it is drawn: textured ones
+ * show their texels unmodulated (no lighting, shading or fog tint),
+ * untextured ones a mid grey. Only the colour words change (the vertices,
+ * so PGXP's precise ones, stay). Changes VRAM. */
+void gpu_vertex_color_off_set(int on) { s_nocolor = on ? 1 : 0; }
+int  gpu_vertex_color_off_enabled(void) { return s_nocolor; }
+
+static void nocolor_polygon(uint8_t opcode) {
+    const int quad = (opcode & 0x08) != 0, shaded = (opcode & 0x10) != 0;
+    const int stride = shaded ? ((opcode & 0x04) ? 3 : 2) : 0;
+    gp0_cmd_buf[0] = (gp0_cmd_buf[0] & 0xFF000000u) | 0x808080u;
+    for (int i = 1; stride && i < (quad ? 4 : 3); i++)
+        gp0_cmd_buf[i * stride] = (gp0_cmd_buf[i * stride] & 0xFF000000u) | 0x808080u;
+}
+
 static uint32_t notex_colour(uint32_t c24) {
     uint32_t out = 0;
     for (int sh = 0; sh < 24; sh += 8) {
@@ -8174,6 +8192,8 @@ static void gp0_dispatch_command(uint8_t opcode) {
         }
         if (s_wireframe || s_wf_capture)
             wf_record_polygon(opcode);                 /* then drawn as usual */
+        if (s_nocolor)
+            nocolor_polygon(opcode);                   /* neutral colours */
         if (s_notex && (opcode & 0x04)) {
             notex_polygon(opcode);                     /* without its texture */
             return;
