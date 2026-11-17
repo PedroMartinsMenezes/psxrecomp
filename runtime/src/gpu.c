@@ -8223,6 +8223,28 @@ void gpu_host_textured_triangle(const float x[3], const float y[3], const float 
                               (uint16_t)(tpage & 0x1FF));
 }
 
+/* A host flat-coloured triangle (Gouraud with per-vertex colours), drawn
+ * like the game's (precise position, PGXP depth), as above. */
+void gpu_host_shaded_triangle(const float x[3], const float y[3], const float z[3],
+                              const uint32_t color24[3]) {
+    int32_t ix[3], iy[3], fx[3], fy[3];
+    for (int i = 0; i < 3; i++) {
+        if (!(z[i] > 0.0f) || x[i] < -32000.0f || x[i] > 32000.0f || y[i] < -32000.0f || y[i] > 32000.0f) return;
+        ix[i] = (int32_t)floorf(x[i] + 0.5f);
+        iy[i] = (int32_t)floorf(y[i] + 0.5f);
+        fx[i] = (int32_t)(x[i] * 65536.0f);
+        fy[i] = (int32_t)(y[i] * 65536.0f);
+    }
+    if (draw_area_out_bbox(ix, iy, 3)) return;
+    gr_set_semi_transparency(0, (int)semi_transparency);
+    g_gr_skip_triangle = 0;
+    gr_set_perspective_triangle(0, 0.0f, 0.0f, 0.0f);
+    gr_set_precise_triangle(1, fx[0], fy[0], fx[1], fy[1], fx[2], fy[2]);
+    if (gl_renderer_pgxp_render_wanted()) gr_set_depth_triangle(1, z[0], z[1], z[2]);
+    gr_draw_gouraud_triangle(ix[0], iy[0], rgb888_to_rgb555(color24[0]), ix[1], iy[1], rgb888_to_rgb555(color24[1]),
+                             ix[2], iy[2], rgb888_to_rgb555(color24[2]));
+}
+
 static int poly_is_projected(void) {
     uint16_t z = 0;
     if (gp0_cmd_source_addr == 0xFFFFFFFFu) return 0;

@@ -143,6 +143,9 @@ void gpu_set_world_layer(GpuWorldLayerFn fn, void* user);
 void gpu_host_textured_triangle(const float x[3], const float y[3], const float z[3],
                                 const uint8_t u[3], const uint8_t v[3],
                                 uint16_t clut, uint16_t tpage, uint32_t color24);
+/* The same without texture: Gouraud colours per vertex (0xBBGGRR). */
+void gpu_host_shaded_triangle(const float x[3], const float y[3], const float z[3],
+                              const uint32_t color24[3]);
 /* Host-only: every polygon's vertex colours replaced by the neutral 0x808080
  * (textures unmodulated, untextured polygons grey; gpu.c). Changes VRAM. */
 void gpu_vertex_color_off_set(int on);
