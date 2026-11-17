@@ -8177,7 +8177,64 @@ static void notex_polygon(uint8_t opcode) {
     }
 }
 
+/* ---- World layer (gpu_set_world_layer) -------------------------------------
+ * Host-only. A title draws geometry of its own into the frame, once per
+ * displayed frame, right before the first projected polygon (a polygon whose
+ * first vertex carries a PGXP depth: GTE-projected 3D), so after the 2D the
+ * game drew under its world (sky, clear fill) and before its 3D, which then
+ * paints over it in its own order. Re-armed at each GP1(05h) display start.
+ * Needs the PGXP dataflow (geometry correction) to tell projected polygons. */
+static GpuWorldLayerFn s_world_fn = NULL;
+static void           *s_world_user = NULL;
+static int             s_world_done = 0;
+
+void gpu_set_world_layer(GpuWorldLayerFn fn, void *user) {
+    s_world_user = user;
+    s_world_fn = fn;
+    s_world_done = 0;
+}
+
+/* A host textured triangle, drawn like the game's (setup, precise position,
+ * perspective, PGXP depth), from VRAM coordinates (the drawing offset already
+ * added) and camera depths. GPU state (texpage, semi-transparency mode,
+ * texture window) is not latched. */
+void gpu_host_textured_triangle(const float x[3], const float y[3], const float z[3],
+                                const uint8_t u[3], const uint8_t v[3],
+                                uint16_t clut, uint16_t tpage, uint32_t color24) {
+    int32_t ix[3], iy[3], fx[3], fy[3];
+    float q[3], qmax = 0.0f;
+    for (int i = 0; i < 3; i++) {
+        if (!(z[i] > 0.0f) || x[i] < -32000.0f || x[i] > 32000.0f || y[i] < -32000.0f || y[i] > 32000.0f) return;
+        ix[i] = (int32_t)floorf(x[i] + 0.5f);
+        iy[i] = (int32_t)floorf(y[i] + 0.5f);
+        fx[i] = (int32_t)(x[i] * 65536.0f);
+        fy[i] = (int32_t)(y[i] * 65536.0f);
+        q[i] = 1.0f / z[i];
+        if (q[i] > qmax) qmax = q[i];
+    }
+    if (draw_area_out_bbox(ix, iy, 3)) return;
+    setup_textured_draw(color24, 0, 0);
+    g_gr_skip_triangle = 0;
+    gr_set_precise_triangle(1, fx[0], fy[0], fx[1], fy[1], fx[2], fy[2]);
+    gr_set_perspective_triangle(1, q[0] / qmax, q[1] / qmax, q[2] / qmax);
+    if (gl_renderer_pgxp_render_wanted()) gr_set_depth_triangle(1, z[0], z[1], z[2]);
+    gr_draw_textured_triangle(ix[0], iy[0], u[0], v[0], ix[1], iy[1], u[1], v[1], ix[2], iy[2], u[2], v[2],
+                              (uint16_t)((clut & 0x3F) * 16), (uint16_t)((clut >> 6) & 0x1FF),
+                              (uint16_t)(tpage & 0x1FF));
+}
+
+static int poly_is_projected(void) {
+    uint16_t z = 0;
+    if (gp0_cmd_source_addr == 0xFFFFFFFFu) return 0;
+    return gte_precision_load_word(GPU_RAM_KEY(gp0_cmd_source_addr + 4u), gp0_cmd_buf[1],
+                                   NULL, NULL, &z) && z != 0;
+}
+
 static void gp0_dispatch_command(uint8_t opcode) {
+    if (opcode >= 0x20 && opcode <= 0x3F && s_world_fn && !s_world_done && poly_is_projected()) {
+        s_world_done = 1;
+        s_world_fn((int)draw_offset_x, (int)draw_offset_y, s_world_user);
+    }
     if (opcode >= 0x20 && opcode <= 0x3F) {
         pc_count_polygon(opcode);
         if (s_pick_on) {
@@ -8664,6 +8721,7 @@ static void gp1_display_area_start(uint32_t val) {
     display_area_y = (val >> 10) & 0x1FF;
     ws_note_display_base(display_area_x);  /* learn the display buffer set (native-wide) */
     wf_note_display_start(display_area_x, display_area_y);
+    s_world_done = 0;                          /* world layer: the next frame */
     gpu_timeline_note(GTL_DISP_START, display_area_x, display_area_y);
 }
 

@@ -127,6 +127,22 @@ int  gpu_wireframe_enabled(void);
  * the wireframe overlay instead (gpu.c, "Texture off"). Changes VRAM. */
 void gpu_texture_off_set(int on);
 int  gpu_texture_off_enabled(void);
+/* Host-only world layer: fn runs once per displayed frame, inside GP0
+ * processing (emulation thread), right before the first GTE-projected polygon
+ * (PGXP depth on its first vertex), with the drawing offset in effect; it may
+ * draw with gl_renderer_draw_projected_triangle (in order with the game's
+ * drawing). Re-armed at each GP1(05h). NULL removes it. Needs PGXP geometry. */
+typedef void (*GpuWorldLayerFn)(int draw_offset_x, int draw_offset_y, void* user);
+void gpu_set_world_layer(GpuWorldLayerFn fn, void* user);
+/* Host-only: one textured, opaque triangle drawn like a game polygon (precise
+ * position, perspective-correct texturing, PGXP depth when the renderer uses
+ * it) from VRAM coordinates (drawing offset added; within +-32000) and camera
+ * depths (> 0; z = the GTE's SZ scale). Texels from VRAM through tpage / CLUT
+ * (GP0 words); color24 modulates (0x808080 = as is). No GPU state latched.
+ * Called from a world layer (in order with the game's drawing). */
+void gpu_host_textured_triangle(const float x[3], const float y[3], const float z[3],
+                                const uint8_t u[3], const uint8_t v[3],
+                                uint16_t clut, uint16_t tpage, uint32_t color24);
 /* Host-only: every polygon's vertex colours replaced by the neutral 0x808080
  * (textures unmodulated, untextured polygons grey; gpu.c). Changes VRAM. */
 void gpu_vertex_color_off_set(int on);

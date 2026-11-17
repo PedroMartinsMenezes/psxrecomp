@@ -117,8 +117,8 @@ static void apply_defaults(void) {
     }
     if (want_default(HOST_KEYMAP_CAPTURE_MARK))
         add_bind(HOST_KEYMAP_CAPTURE_MARK, (int)SDLK_m, (int)SDL_SCANCODE_M, KMOD_CTRL);
-    if (want_default(HOST_KEYMAP_PAUSE))
-        add_bind(HOST_KEYMAP_PAUSE, (int)SDLK_SPACE, (int)SDL_SCANCODE_SPACE, 0);
+    /* HOST_KEYMAP_PAUSE: no default key (it was Space); config.ini [KeyMap]
+     * Pause = <key> binds one. */
     if (want_default(HOST_KEYMAP_RECORD_MOVIE))
         add_bind(HOST_KEYMAP_RECORD_MOVIE, (int)SDLK_F1, (int)SDL_SCANCODE_F1, 0);
     if (want_default(HOST_KEYMAP_ACTIVE_PAUSE))
