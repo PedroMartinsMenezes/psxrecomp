@@ -49,6 +49,28 @@ typedef struct {
 static Entry s_entries[FO_MAX_OVERRIDES];
 static int   s_count = 0;
 
+/* phys -> entry index + 1 (0 = empty), open addressing. The hook runs on
+ * every dispatch; a game whose decompiled functions are all installed
+ * registers hundreds of overrides, which a linear scan would pay on every
+ * call. Rebuilt whenever entries move (index_rebuild). */
+#define FO_HASH 4096u   /* power of two, > 2 * FO_MAX_OVERRIDES */
+static uint16_t s_index[FO_HASH];
+
+static uint32_t slot_of(uint32_t phys) { return (phys >> 2) * 2654435761u >> 20 & (FO_HASH - 1u); }
+
+static void index_insert(int i)
+{
+    uint32_t h = slot_of(s_entries[i].phys);
+    while (s_index[h]) h = (h + 1u) & (FO_HASH - 1u);
+    s_index[h] = (uint16_t)(i + 1);
+}
+
+static void index_rebuild(void)
+{
+    memset(s_index, 0, sizeof s_index);
+    for (int i = 0; i < s_count; i++) index_insert(i);
+}
+
 /* call_original support: the address whose hook is currently executing
  * (for redial) and a one-shot bypass armed by func_override_call_original.
  * Dispatch is single-threaded; a nested override (an override whose
@@ -61,9 +83,9 @@ static uint32_t normalise(uint32_t addr) { return addr & 0x1FFFFFFFu; }
 
 static Entry *find(uint32_t phys)
 {
-    for (int i = 0; i < s_count; i++)
-        if (s_entries[i].phys == phys)
-            return &s_entries[i];
+    for (uint32_t h = slot_of(phys); s_index[h]; h = (h + 1u) & (FO_HASH - 1u))
+        if (s_entries[s_index[h] - 1].phys == phys)
+            return &s_entries[s_index[h] - 1];
     return NULL;
 }
 
@@ -103,6 +125,7 @@ static int add_common(const char *id, uint32_t addr, FuncOverrideFn fn,
     e->package = package ? 1 : 0;
     e->credit  = credit;
     s_count++;
+    index_insert(s_count - 1);
     return FO_OK;
 }
 
@@ -146,9 +169,8 @@ int func_override_add_package_scoped(const char *id, uint32_t addr, FuncOverride
 int func_override_active(void) { return s_active_phys != 0; }
 
 /* The hook. Runs on EVERY dispatch, so the common path — nothing registered
- * for this address — must stay cheap. A linear scan over a handful of
- * entries beats a hash for realistic counts and keeps the code honest;
- * revisit if a game ever registers hundreds. */
+ * for this address — must stay cheap: one probe of s_index (a title with
+ * its decompiled functions installed registers hundreds of overrides). */
 static FuncOverrideObserver s_observer = NULL;
 
 static int hook(CPUState *cpu, uint32_t phys)
@@ -157,9 +179,9 @@ static int hook(CPUState *cpu, uint32_t phys)
      * func_override_call_original re-dispatches. */
     if (s_observer && s_bypass_phys != phys && s_observer(cpu, phys))
         return 1;
-    for (int i = 0; i < s_count; i++) {
-        Entry *e = &s_entries[i];
-        if (e->phys != phys) continue;
+    {
+        Entry *e = find(phys);
+        if (!e) return 0;
         /* One-shot bypass: func_override_call_original re-dispatched this
          * address; let the original backend take it exactly once. */
         if (s_bypass_phys == phys) {
@@ -269,6 +291,7 @@ int func_override_reset_package_armed(void)
         w++;
     }
     s_count = w;
+    index_rebuild();
     if (removed) {
         s_active_phys = 0;
         s_bypass_phys = 0;

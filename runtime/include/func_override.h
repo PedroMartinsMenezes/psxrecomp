@@ -116,7 +116,7 @@ struct CPUState;
 extern "C" {
 #endif
 
-#define FO_MAX_OVERRIDES   128
+#define FO_MAX_OVERRIDES   1024   /* a title with its decompiled functions installed registers hundreds */
 #define FO_MAX_ID          64
 #define FO_MAX_GUARD_WORDS 4
 
