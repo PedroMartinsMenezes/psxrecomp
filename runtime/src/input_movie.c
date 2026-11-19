@@ -174,9 +174,9 @@ static const char *rec_base_name(void) {
 
 static void record_header(void) {
     fprintf(s_out,
-            "# psxrecomp input movie v2\n"
+            "# psxrecomp input movie v3\n"
             "# start: first VBlank after loading %s.pst (saved when recording began)\n"
-            "# frame buttons(P1 active-low) lx ly rx ry type   -- rows on change\n"
+            "# frame buttons(P1, bit set = pressed) lx ly rx ry type   -- rows on change\n"
             "# state <frame> <file>: the machine just before that frame is <file> (Rewind, keep mode)\n",
             rec_base_name());
 }
@@ -185,8 +185,9 @@ static void write_row(const RecRow *r) {
     if (r->is_state)
         fprintf(s_out, "state %u %s\n", (unsigned)r->frame, r->file);
     else
+        /* v3: buttons active-high in the file (the pad word is active-low). */
         fprintf(s_out, "%u %04X %02X %02X %02X %02X %u\n", (unsigned)r->frame,
-                (unsigned)r->pad.buttons, (unsigned)r->pad.lx, (unsigned)r->pad.ly,
+                (unsigned)(r->pad.buttons ^ 0xFFFFu), (unsigned)r->pad.lx, (unsigned)r->pad.ly,
                 (unsigned)r->pad.rx, (unsigned)r->pad.ry, (unsigned)r->pad.analog);
 }
 
@@ -329,9 +330,14 @@ static void replay_load(void) {
     FILE *f = fopen(s_path, "r");
     if (!f) return;
     char line[256];
+    unsigned bt_xor = 0; /* v3 files: buttons active-high, flipped back to the pad word */
     while (fgets(line, sizeof line, f)) {
         char *p = line;
         while (*p == ' ' || *p == '\t') p++;
+        if (strncmp(p, "# psxrecomp input movie v", 25) == 0) {
+            bt_xor = atoi(p + 25) >= 3 ? 0xFFFFu : 0u;
+            continue;
+        }
         if (*p == '#' || *p == '\n' || *p == '\r' || *p == 0) continue;
         unsigned fr, bt, lx = 0x80, ly = 0x80, rx = 0x80, ry = 0x80, ty = 0;
         char file[512];
@@ -361,7 +367,7 @@ static void replay_load(void) {
         MovieRow *r = &s_rows[s_nrows++];
         memset(r, 0, sizeof *r);
         r->frame = fr;
-        r->pad.buttons = (uint16_t)bt;
+        r->pad.buttons = (uint16_t)(bt ^ bt_xor);
         r->pad.lx = (uint8_t)lx; r->pad.ly = (uint8_t)ly;
         r->pad.rx = (uint8_t)rx; r->pad.ry = (uint8_t)ry;
         r->pad.analog = (uint8_t)ty;
