@@ -57,6 +57,10 @@ void input_movie_end_frame(void);
  * mid-frame input re-sample. */
 int  input_movie_active(void);
 
+/* PSX_INPUT_REPLAY: 0 no replay, 1 the movie drives P1 (also while its start
+ * state loads), 2 the movie has ended (P1 is live again). */
+int  input_movie_replay_state(void);
+
 /* Rewind while recording. Rewind (psx_rewind.c) restores the machine
  * without a savestate load, so a recording goes on through it; what the
  * movie keeps is PSX_INPUT_REWIND_MODE:

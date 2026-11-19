@@ -606,6 +606,11 @@ int input_movie_active(void) {
     return 0;
 }
 
+int input_movie_replay_state(void) {
+    if (!s_inited || s_mode != MODE_REPLAY) return 0;
+    return s_started && s_frame >= s_end ? 2 : 1;
+}
+
 int input_movie_replay_pad(PsxNetPad *out) {
     if (s_mode != MODE_REPLAY || !s_started || s_frame >= s_end || !s_nrows)
         return 0;

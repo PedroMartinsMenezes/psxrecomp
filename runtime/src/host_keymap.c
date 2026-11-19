@@ -156,8 +156,11 @@ static void apply_defaults(void) {
     }
     if (want_default(HOST_KEYMAP_CAPTURE_MARK))
         add_bind(HOST_KEYMAP_CAPTURE_MARK, (int)SDLK_m, (int)SDL_SCANCODE_M, KMOD_CTRL);
-    /* HOST_KEYMAP_PAUSE: no default key (it was Space); config.ini [KeyMap]
-     * Pause = <key> binds one. */
+    /* Pause: Escape (it was Space until 2026-11-16, then none). Escape is
+     * otherwise only the Back key inside the host menus, which poll their
+     * own loops, and the netplay soft exit, matched before this. */
+    if (want_default(HOST_KEYMAP_PAUSE))
+        add_bind(HOST_KEYMAP_PAUSE, (int)SDLK_ESCAPE, (int)SDL_SCANCODE_ESCAPE, 0);
     if (want_default(HOST_KEYMAP_RECORD_MOVIE))
         add_bind(HOST_KEYMAP_RECORD_MOVIE, (int)SDLK_F1, (int)SDL_SCANCODE_F1, 0);
     if (want_default(HOST_KEYMAP_ACTIVE_PAUSE))

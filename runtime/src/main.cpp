@@ -676,6 +676,17 @@ static std::atomic<bool> s_title_dirty{false};
 /* The active pause is told in the title while the window is not fullscreen
  * (fullscreen: an OSD message instead). */
 static bool              s_title_ap = false;
+/* An input movie replay is told in the title: "Replay" while it drives P1,
+ * "Replay Finished" in the pause its end enters (input_movie_replay_state). */
+static bool              s_replay_end_pause = false;
+/* The Pause hotkey's pause (hotkey_pause_key) is told as "[Paused]". */
+static bool              s_title_paused = false;
+
+static const char *title_replay_tag(void) {
+    if (s_replay_end_pause) return "[Replay Finished]";
+    if (s_title_paused) return input_movie_replay_state() == 1 ? "[Replay]  [Paused]" : "[Paused]";
+    return input_movie_replay_state() == 1 ? "[Replay]" : "";
+}
 
 static bool window_fullscreen(void) {
     return sdl_window && (SDL_GetWindowFlags(sdl_window) & SDL_WINDOW_FULLSCREEN) != 0;
@@ -691,6 +702,8 @@ extern "C" void psx_host_set_title_suffix(const char *suffix) {
 
 static std::string title_suffix_get(void) {
     std::string ap = s_title_ap && !window_fullscreen() ? "[Active Pause]" : "";
+    const std::string rp = title_replay_tag();
+    if (!rp.empty()) ap = ap.empty() ? rp : rp + "  " + ap;
     std::lock_guard<std::mutex> lk(s_title_mx);
     if (ap.empty()) return s_title_suffix;
     return s_title_suffix.empty() ? ap : ap + "  " + s_title_suffix;
@@ -698,8 +711,11 @@ static std::string title_suffix_get(void) {
 
 static void title_suffix_apply(void) {
     static bool shown_ap = false;            /* the tag as last applied */
+    static const char *shown_rp = "";
     const bool ap = s_title_ap && !window_fullscreen();
     if (ap != shown_ap) { shown_ap = ap; s_title_dirty = true; }   /* also a fullscreen switch */
+    const char *rp = title_replay_tag();     /* string literals: compare pointers */
+    if (rp != shown_rp) { shown_rp = rp; s_title_dirty = true; }
     if (!s_title_dirty || !sdl_window) return;   /* headless: no window */
     s_title_dirty = false;
     if (s_title_base.empty()) {
@@ -8779,7 +8795,7 @@ static bool host_pause_event(const SDL_Event& ev) {
     return psx_host_input_sink_dispatch(&ev) != 0;
 }
 
-/* Pause hotkey ([KeyMap] Pause, default Space): one host pause reference,
+/* Pause hotkey ([KeyMap] Pause, default Escape): one host pause reference,
  * pushed from the normal event drain and popped from host_pause_loop. The
  * push refuses under netplay (the refusal probe), so a peer never stalls the
  * session. Other pause owners (overlay, debug) nest independently. */
@@ -8791,12 +8807,15 @@ static bool hotkey_pause_key(int key, int scancode, int mod, int repeat) {
     if (g_hotkey_pause_held) {
         psx_host_pause_pop();
         g_hotkey_pause_held = false;
+        s_title_paused = false;
     } else if (psx_host_pause_push("hotkey")) {
         g_hotkey_pause_held = true;
+        s_title_paused = true;
         host_osd_push("Paused", 1500);
     } else {
         host_osd_push("Pause is unavailable in this game mode.", 1500);
     }
+    title_suffix_apply();                    /* the pause loop does not apply it */
     return true;
 }
 
@@ -8892,6 +8911,7 @@ static bool active_pause_key(int key, int scancode, int mod, int repeat) {
     if (g_hotkey_pause_held) {
         psx_host_pause_pop();
         g_hotkey_pause_held = false;
+        s_title_paused = false;
     }
     active_pause_toggle();
     return true;
@@ -8967,6 +8987,13 @@ static void host_pause_loop(void) {
         while (!g_headless && SDL_PollEvent(&ev)) {
             (void)psx_local_mouse_event(ev);
             if (host_pause_event(ev)) continue;
+            /* The pause a replay's end entered: any key goes on (P1 live). */
+            if (s_replay_end_pause && g_hotkey_pause_held && ev.type == SDL_KEYDOWN &&
+                !ev.key.repeat) {
+                psx_host_pause_pop();
+                g_hotkey_pause_held = false;
+                continue;
+            }
             if (g_hotkey_pause_held && hotkey_pause_event(ev)) continue;
             if (g_hotkey_pause_held && ev.type == SDL_KEYDOWN) {
 #if defined(PSX_SDL3)
@@ -9279,6 +9306,20 @@ static bool window_rect_visible(const int r[4]) {
 #endif
 }
 
+/* The console window (RelWithDebInfo / Debug are console programs) is kept
+ * as "console=x,y,w,h", its outer rect in screen pixels. A console hosted by
+ * Windows Terminal has no window of its own to move, so it is skipped there. */
+#if defined(_WIN32)
+static HWND console_window_own(void) {
+    HWND h = GetConsoleWindow();
+    if (!h || !IsWindowVisible(h)) return nullptr;
+    char cls[64] = "";
+    GetClassNameA(h, cls, sizeof cls);
+    if (std::strcmp(cls, "ConsoleWindowClass") != 0) return nullptr;  /* conhost only */
+    return h;
+}
+#endif
+
 static void window_layout_load(SDL_Window *game, const std::string &path) {
     g_window_layout_path = path;
     FILE *f = std::fopen(path.c_str(), "rb");
@@ -9294,6 +9335,13 @@ static void window_layout_load(SDL_Window *game, const std::string &path) {
             }
         } else if (std::sscanf(line, "tool=%d,%d,%d,%d", &r[0], &r[1], &r[2], &r[3]) == 4) {
             if (window_rect_visible(r)) gl_renderer_toolwin_set_rect(r[0], r[1], r[2], r[3]);
+        } else if (std::sscanf(line, "console=%d,%d,%d,%d", &r[0], &r[1], &r[2], &r[3]) == 4) {
+#if defined(_WIN32)
+            HWND h = console_window_own();
+            if (h && window_rect_visible(r) && !IsZoomed(h) && !IsIconic(h))
+                SetWindowPos(h, nullptr, r[0], r[1], r[2], r[3],
+                             SWP_NOZORDER | SWP_NOACTIVATE);
+#endif
         } else {
             int i = 0;
             if (std::sscanf(line, "tool%d=%d,%d,%d,%d", &i, &r[0], &r[1], &r[2], &r[3]) == 5 &&
@@ -9306,18 +9354,30 @@ static void window_layout_load(SDL_Window *game, const std::string &path) {
 
 static void window_layout_save(void) {
     if (g_window_layout_path.empty() || !sdl_window || g_headless) return;
-    int g[4] = { 0, 0, 0, 0 }, t[4] = { 0, 0, 0, 0 };
-    bool have_g = false;
-    /* Keep the saved game rect when the window is not in a normal state. */
+    int g[4] = { 0, 0, 0, 0 }, t[4] = { 0, 0, 0, 0 }, c[4] = { 0, 0, 0, 0 };
+    bool have_g = false, have_c = false;
+    /* Keep the saved game / console rect when the window is not in a normal state. */
     {
         FILE *f = std::fopen(g_window_layout_path.c_str(), "rb");
         if (f) {
             char line[128];
-            while (std::fgets(line, sizeof line, f))
+            while (std::fgets(line, sizeof line, f)) {
                 if (std::sscanf(line, "game=%d,%d,%d,%d", &g[0], &g[1], &g[2], &g[3]) == 4) have_g = true;
+                if (std::sscanf(line, "console=%d,%d,%d,%d", &c[0], &c[1], &c[2], &c[3]) == 4) have_c = true;
+            }
             std::fclose(f);
         }
     }
+#if defined(_WIN32)
+    {
+        HWND h = console_window_own();
+        RECT rc;
+        if (h && !IsZoomed(h) && !IsIconic(h) && GetWindowRect(h, &rc)) {
+            c[0] = rc.left; c[1] = rc.top; c[2] = rc.right - rc.left; c[3] = rc.bottom - rc.top;
+            have_c = true;
+        }
+    }
+#endif
     const Uint64 fl = (Uint64)SDL_GetWindowFlags(sdl_window);
     if (!(fl & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MAXIMIZED | SDL_WINDOW_MINIMIZED))) {
         SDL_GetWindowPosition(sdl_window, &g[0], &g[1]);
@@ -9329,6 +9389,7 @@ static void window_layout_save(void) {
     if (!f) return;
     if (have_g) std::fprintf(f, "game=%d,%d,%d,%d\n", g[0], g[1], g[2], g[3]);
     if (have_t) std::fprintf(f, "tool=%d,%d,%d,%d\n", t[0], t[1], t[2], t[3]);
+    if (have_c) std::fprintf(f, "console=%d,%d,%d,%d\n", c[0], c[1], c[2], c[3]);
     for (int i = 1; i < GL_TOOLWIN_MAX; i++)
         if (gl_renderer_toolwin_at_get_rect(i, &t[0], &t[1], &t[2], &t[3]))
             std::fprintf(f, "tool%d=%d,%d,%d,%d\n", i, t[0], t[1], t[2], t[3]);
@@ -9868,6 +9929,23 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
         psx_selfcheck_finish_frame(
             (g_offline_pad_count >= 3 && !sio_get_multitap()) ? 1 : 0);
         input_movie_end_frame();
+        /* A replay that just ended pauses (windowed): "Replay Finished" in the
+         * title until a key goes on with P1 live. The pad of this boundary was
+         * the movie's last row, so nothing live reached the game yet. */
+        {
+            static bool replay_ended = false;
+            const bool ended = input_movie_replay_state() == 2;
+            if (ended && !replay_ended && !g_headless && !g_hotkey_pause_held &&
+                psx_host_pause_push("replay end")) {
+                g_hotkey_pause_held = true;
+                s_replay_end_pause = true;
+                host_osd_push("Replay finished: press a key to go on", 3000);
+                title_suffix_apply();
+                host_pause_loop();
+                s_replay_end_pause = false;
+            }
+            replay_ended = ended;
+        }
     }
     /* Headless has no pads; PSX_RUMBLE_TRACE still logs what would be sent. */
     if (!g_headless || std::getenv("PSX_RUMBLE_TRACE")) update_controller_rumble();
