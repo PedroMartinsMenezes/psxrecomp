@@ -1151,6 +1151,7 @@ extern "C" void psx_frontend_on_savestate_refused(int is_load, int slot,
 }
 
 extern "C" void psx_frontend_on_savestate_loaded(void) {
+    input_movie_note_restore();   /* a Rewind while recording (input_movie.h) */
     ++s_fmv_timeline_epoch;
     psx_projection_reset_session();
     psx_local_mouse_reset();

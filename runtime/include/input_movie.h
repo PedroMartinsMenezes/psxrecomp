@@ -57,6 +57,37 @@ void input_movie_end_frame(void);
  * mid-frame input re-sample. */
 int  input_movie_active(void);
 
+/* Rewind while recording. Rewind (psx_rewind.c) restores the machine
+ * without a savestate load, so a recording goes on through it; what the
+ * movie keeps is PSX_INPUT_REWIND_MODE:
+ *   delete (default)  the movie goes back with the machine: the frame the
+ *                     Rewind returned to is found by the guest cycle count
+ *                     at each frame's start (the first boundary after the
+ *                     restore has the count that boundary had), the rows of
+ *                     that frame and later are deleted (the .txt rewritten)
+ *                     and recording goes on from there. The movie replays
+ *                     as if the abandoned stretch never happened.
+ *   keep              the Rewind is a virtual input: the restored machine is
+ *                     saved beside the movie as <base>_rwN.pst and the row
+ *                     "state <frame> <base>_rwN.pst" says the machine just
+ *                     before <frame> is that file; frames go on counting.
+ *                     A replay loads the file when it reaches <frame> (its
+ *                     frames stand still until the load is done).
+ * Going back before the recording's frame 0 (delete) stops it.
+ * PSX_INPUT_RECORD_AFTER_LOAD=1 (with PSX_INPUT_RECORD): the first
+ * savestate load that completes starts a recording, as the record hotkey
+ * pressed right then would (its start state is saved at once after it).
+ * PSX_INPUT_REWIND_AT=<boundary>[:<steps>] (headless tests): at that
+ * boundary since launch, open Rewind, step back <steps> snapshots and load
+ * (with it set, the movie code also counts Rewind's frames, which a
+ * headless run without the debug host layer does not). */
+void input_movie_note_restore(void);   /* psx_frontend_on_savestate_loaded */
+/* The mode at run time (a title's settings UI; any thread): 1 keep, 0
+ * delete. Starts as PSX_INPUT_REWIND_MODE; takes effect at the next Rewind,
+ * also within a running recording (the two kinds of rows mix). */
+void input_movie_set_rewind_keep(int keep);
+int  input_movie_rewind_keep(void);
+
 /* Record hotkey: start (stages the start-state save) or stop a recording.
  * Reports on the OSD. No-op while replaying or without PSX_INPUT_RECORD. */
 void input_movie_toggle_record(void);

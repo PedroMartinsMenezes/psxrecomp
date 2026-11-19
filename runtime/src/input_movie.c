@@ -3,6 +3,8 @@
 #include "savestate.h"
 #include "gpu.h"
 #include "host_osd.h"
+#include "psx_cycles.h"
+#include "psx_rewind.h"
 
 extern uint8_t *g_psx_ram;   /* psx_cyc.h; 2 MB main RAM */
 
@@ -36,12 +38,39 @@ static char s_rec_base[1024];    /* movie path without extension           */
 static long s_record_at = -1;    /* PSX_INPUT_RECORD_AT: start boundary    */
 static long s_record_stop = -1;  /*   ...and stop boundary (":stop")       */
 
+/* record + Rewind (input_movie.h, "Rewind while recording") */
+enum { RW_DELETE = 0, RW_KEEP = 1 };
+typedef struct RecRow {
+    uint32_t frame;
+    int is_state;                /* a "state" event, else a pad row        */
+    PsxNetPad pad;
+    char file[64];               /* the event's state file (base name)     */
+} RecRow;
+static volatile int s_rw_mode = RW_DELETE; /* PSX_INPUT_REWIND_MODE, or the UI */
+static RecRow *s_rec = NULL;         /* every row written, in order        */
+static size_t s_nrec = 0, s_rec_cap = 0;
+static uint64_t *s_cyc = NULL;       /* guest cycles at each frame's start */
+static size_t s_cyc_cap = 0;
+static int s_restored = 0;           /* a machine restore was reported     */
+static int s_rw_save_pending = 0;    /* keep: the post-rewind save staged  */
+static unsigned s_rw_count = 0;      /* keep: state files written          */
+static char s_rw_file[64];
+static int s_record_after_load = 0;  /* PSX_INPUT_RECORD_AFTER_LOAD        */
+static long s_rewind_at = -1;        /* PSX_INPUT_REWIND_AT (test hook)    */
+static int s_rewind_steps = 1;
+static int s_rewind_capture = 0;     /* PSX_INPUT_REWIND_CAPTURE (test hook) */
+
 /* replay */
 static MovieRow *s_rows = NULL;
 static size_t s_nrows = 0, s_cap = 0, s_cursor = 0;
 static uint32_t s_end = 0;       /* first frame NOT covered by the movie  */
 static char s_replay_state[1100];/* <movie>.pst, when it exists           */
 static int s_replay_state_done = 0;
+typedef struct StateEvent { uint32_t frame; char path[1100]; } StateEvent;
+static StateEvent *s_events = NULL;  /* keep-mode "state" rows             */
+static size_t s_nevents = 0, s_next_event = 0;
+static int s_ev_waiting = 0;         /* an event's load staged, not done   */
+static uint32_t s_ev_frame = 0;
 
 /* automated test harness (headless A/B runs) */
 static int s_unthrottled = 0;    /* PSX_UNTHROTTLED: no wall-clock pacing   */
@@ -67,6 +96,8 @@ static uint64_t fnv64(const void *p, size_t n) {
 
 static long s_dump_frame = -1;   /* PSX_REPLAY_DUMP=<frame>:<file> */
 static char s_dump_path[1024];
+static uint32_t s_watch[8];      /* PSX_REPLAY_WATCH=<hex addr>[,..]: RAM words in the log */
+static int s_nwatch = 0;
 
 static void log_frame_state(void) {
     if (s_dump_frame >= 0 && (long)s_frame == s_dump_frame && g_psx_ram) {
@@ -76,9 +107,15 @@ static void log_frame_state(void) {
     if (!s_log) return;
     const uint8_t *ram = g_psx_ram;
     const uint16_t *vram = gpu_get_vram();
-    fprintf(s_log, "%u %016llx %016llx\n", (unsigned)s_frame,
+    fprintf(s_log, "%u %016llx %016llx", (unsigned)s_frame,
             ram ? (unsigned long long)fnv64(ram, 2u * 1024u * 1024u) : 0ull,
             vram ? (unsigned long long)fnv64(vram, 1024u * 512u * 2u) : 0ull);
+    for (int i = 0; i < s_nwatch && ram; i++) {   /* PSX_REPLAY_WATCH */
+        uint32_t w;
+        memcpy(&w, ram + (s_watch[i] & 0x1FFFFCu), 4);
+        fprintf(s_log, " %08x", (unsigned)w);
+    }
+    fputc('\n', s_log);
 }
 
 static int pad_equal(const PsxNetPad *a, const PsxNetPad *b) {
@@ -128,24 +165,138 @@ static void record_make_base(void) {
     }
 }
 
+static const char *rec_base_name(void) {
+    const char *name = strrchr(s_rec_base, '/');
+    const char *alt = strrchr(s_rec_base, '\\');
+    if (alt > name) name = alt;
+    return name ? name + 1 : s_rec_base;
+}
+
+static void record_header(void) {
+    fprintf(s_out,
+            "# psxrecomp input movie v2\n"
+            "# start: first VBlank after loading %s.pst (saved when recording began)\n"
+            "# frame buttons(P1 active-low) lx ly rx ry type   -- rows on change\n"
+            "# state <frame> <file>: the machine just before that frame is <file> (Rewind, keep mode)\n",
+            rec_base_name());
+}
+
+static void write_row(const RecRow *r) {
+    if (r->is_state)
+        fprintf(s_out, "state %u %s\n", (unsigned)r->frame, r->file);
+    else
+        fprintf(s_out, "%u %04X %02X %02X %02X %02X %u\n", (unsigned)r->frame,
+                (unsigned)r->pad.buttons, (unsigned)r->pad.lx, (unsigned)r->pad.ly,
+                (unsigned)r->pad.rx, (unsigned)r->pad.ry, (unsigned)r->pad.analog);
+}
+
+/* Append a row to the movie (memory + file). */
+static void rec_add(const RecRow *r) {
+    if (s_nrec == s_rec_cap) {
+        size_t nc = s_rec_cap ? s_rec_cap * 2 : 1024;
+        RecRow *nr = (RecRow *)realloc(s_rec, nc * sizeof *nr);
+        if (!nr) { record_stop("Recording stopped: out of memory"); return; }
+        s_rec = nr; s_rec_cap = nc;
+    }
+    s_rec[s_nrec++] = *r;
+    write_row(r);
+    fflush(s_out);
+}
+
+/* Remember the guest cycle count at the start of frame f (delete mode finds
+ * the frame a Rewind went back to by it). */
+static void cyc_note(uint32_t f, uint64_t cycles) {
+    if (f >= s_cyc_cap) {
+        size_t nc = s_cyc_cap ? s_cyc_cap * 2 : 4096;
+        while (nc <= f) nc *= 2;
+        uint64_t *n = (uint64_t *)realloc(s_cyc, nc * sizeof *n);
+        if (!n) return;
+        s_cyc = n; s_cyc_cap = nc;
+    }
+    s_cyc[f] = cycles;
+}
+
 static void record_open(void) {
     char path[1100];
     snprintf(path, sizeof path, "%s.txt", s_rec_base);
     s_out = fopen(path, "w");
     s_have_prev = 0;
+    s_nrec = 0;
+    s_rw_count = 0;
+    s_rw_save_pending = 0;
+    s_restored = 0;
     if (!s_out) return;
-    {
-        const char *name = strrchr(s_rec_base, '/');
-        const char *alt = strrchr(s_rec_base, '\\');
-        if (alt > name) name = alt;
-        name = name ? name + 1 : s_rec_base;
-        fprintf(s_out,
-                "# psxrecomp input movie v2\n"
-                "# start: first VBlank after loading %s.pst (saved when recording began)\n"
-                "# frame buttons(P1 active-low) lx ly rx ry type   -- rows on change\n",
-                name);
+    record_header();
+    fflush(s_out);
+}
+
+/* Delete mode: the movie again from its start up to (not including) frame
+ * f; later rows are gone. */
+static void record_truncate(uint32_t f) {
+    char path[1100];
+    while (s_nrec && s_rec[s_nrec - 1].frame >= f) s_nrec--;
+    fclose(s_out);
+    snprintf(path, sizeof path, "%s.txt", s_rec_base);
+    s_out = fopen(path, "w");
+    if (!s_out) { s_started = 0; host_osd_push("Recording failed: cannot rewrite the movie", 3000); return; }
+    record_header();
+    s_have_prev = 0;
+    for (size_t i = 0; i < s_nrec; i++) {
+        write_row(&s_rec[i]);
+        if (!s_rec[i].is_state) { s_prev = s_rec[i].pad; s_have_prev = 1; }
     }
     fflush(s_out);
+}
+
+/* A Rewind restored the machine while recording (first boundary after it). */
+static void record_on_rewind(void) {
+    char msg[160];
+    if (s_rw_mode == RW_DELETE) {
+        const uint64_t now = psx_get_cycle_count();
+        uint32_t f = 0;
+        if (s_frame == 0 || now < s_cyc[0]) {
+            record_stop("Recording stopped: Rewind went back before it started");
+            return;
+        }
+        while (f < s_frame && s_cyc[f] < now) f++;
+        /* f: the first recorded frame starting at or after the restored
+         * point; equal cycles = the very boundary the original run had. */
+        const int exact = f < s_frame && s_cyc[f] == now;
+        record_truncate(f);
+        if (!s_out) return;
+        snprintf(msg, sizeof msg, "Recording: back to frame %u%s, later input deleted",
+                 (unsigned)f, exact ? "" : " (approx.)");
+        s_frame = f;
+        host_osd_push(msg, 2500);
+        return;
+    }
+    /* Keep: the restored machine becomes a state file the movie loads at
+     * this point; the frames go on counting. */
+    if (s_rw_save_pending) return;                 /* the previous one first */
+    {
+        char pst[1200];
+        snprintf(s_rw_file, sizeof s_rw_file, "%s_rw%u.pst", rec_base_name(), s_rw_count + 1);
+        snprintf(pst, sizeof pst, "%.*s%s", (int)(rec_base_name() - s_rec_base), s_rec_base, s_rw_file);
+        if (!savestate_request_save_file(pst)) {
+            record_stop("Recording stopped: cannot save the Rewind state");
+            return;
+        }
+        s_rw_save_pending = 1;
+    }
+}
+
+void input_movie_note_restore(void) {
+    s_restored = 1;
+}
+
+void input_movie_set_rewind_keep(int keep) {
+    if (!s_inited) input_movie_init();     /* the environment first, then this */
+    s_rw_mode = keep ? RW_KEEP : RW_DELETE;
+}
+
+int input_movie_rewind_keep(void) {
+    if (!s_inited) input_movie_init();
+    return s_rw_mode == RW_KEEP;
 }
 
 void input_movie_toggle_record(void) {
@@ -183,7 +334,22 @@ static void replay_load(void) {
         while (*p == ' ' || *p == '\t') p++;
         if (*p == '#' || *p == '\n' || *p == '\r' || *p == 0) continue;
         unsigned fr, bt, lx = 0x80, ly = 0x80, rx = 0x80, ry = 0x80, ty = 0;
+        char file[512];
         if (sscanf(p, "end %u", &fr) == 1) { s_end = fr; continue; }
+        if (sscanf(p, "state %u %511s", &fr, file) == 2) {
+            /* Keep-mode Rewind: <file> is beside the movie. */
+            StateEvent *ne = (StateEvent *)realloc(s_events, (s_nevents + 1) * sizeof *ne);
+            if (!ne) break;
+            s_events = ne;
+            {
+                char *sep = strrchr(s_path, '/'), *alt = strrchr(s_path, '\\');
+                if (alt > sep) sep = alt;
+                snprintf(s_events[s_nevents].path, sizeof s_events[s_nevents].path, "%.*s%s",
+                         sep ? (int)(sep + 1 - s_path) : 0, s_path, file);
+            }
+            s_events[s_nevents++].frame = fr;
+            continue;
+        }
         if (sscanf(p, "%u %x %x %x %x %x %u", &fr, &bt, &lx, &ly, &rx, &ry, &ty) < 2)
             continue;
         if (s_nrows == s_cap) {
@@ -228,6 +394,16 @@ void input_movie_init(void) {
         if ((e = getenv("PSX_UNTHROTTLED")) && e[0] && e[0] != '0') s_unthrottled = 1;
         if ((e = getenv("PSX_AUTOLOAD_SLOT")) && e[0]) s_autoload_slot = atoi(e);
         if ((e = getenv("PSX_REPLAY_EXIT")) && e[0] && e[0] != '0') s_exit_at_end = 1;
+        if ((e = getenv("PSX_REPLAY_WATCH")) && e[0]) {
+            const char *q = e;
+            while (*q && s_nwatch < 8) {
+                char *end;
+                unsigned long v = strtoul(q, &end, 16);
+                if (end == q) break;
+                s_watch[s_nwatch++] = (uint32_t)v;
+                q = (*end == ',') ? end + 1 : end;
+            }
+        }
         if ((e = getenv("PSX_REPLAY_DUMP")) && e[0]) {
             char *colon = strchr(e, ':');
             if (colon && colon != e) {
@@ -244,6 +420,18 @@ void input_movie_init(void) {
             s_record_at = atol(e);
             if (colon) s_record_stop = atol(colon + 1);
         }
+        if ((e = getenv("PSX_INPUT_RECORD_AFTER_LOAD")) && e[0] && e[0] != '0') s_record_after_load = 1;
+        if ((e = getenv("PSX_INPUT_REWIND_MODE")) && e[0])
+            s_rw_mode = (e[0] == 'k' || e[0] == 'K' || e[0] == '2') ? RW_KEEP : RW_DELETE;
+        if ((e = getenv("PSX_INPUT_REWIND_AT")) && e[0]) {
+            const char *colon = strchr(e, ':');
+            s_rewind_at = atol(e);
+            if (colon) s_rewind_steps = atoi(colon + 1);
+        }
+    }
+    {
+        const char *c = getenv("PSX_INPUT_REWIND_CAPTURE");
+        if (c && c[0] && c[0] != '0') s_rewind_capture = 1;
     }
     const char *rec = getenv("PSX_INPUT_RECORD");
     const char *rep = getenv("PSX_INPUT_REPLAY");
@@ -251,14 +439,15 @@ void input_movie_init(void) {
         snprintf(s_path, sizeof s_path, "%s", rep);
         s_mode = MODE_REPLAY;
         replay_load();
-        printf("psxrecomp: input replay %s (%u rows, %u frames)%s%s\n",
-               s_path, (unsigned)s_nrows, (unsigned)s_end,
+        printf("psxrecomp: input replay %s (%u rows, %u Rewind states, %u frames)%s%s\n",
+               s_path, (unsigned)s_nrows, (unsigned)s_nevents, (unsigned)s_end,
                s_replay_state[0] ? ", start state " : "", s_replay_state);
     } else if (rec && *rec) {
         snprintf(s_path, sizeof s_path, "%s", rec);
         s_mode = MODE_RECORD;
         atexit(record_close);
-        printf("psxrecomp: input record %s (starts when the record hotkey is pressed)\n", s_path);
+        printf("psxrecomp: input record %s (starts when the record hotkey is pressed; Rewind: %s input)\n",
+               s_path, s_rw_mode == RW_KEEP ? "keep" : "delete");
     }
     PSXSavestateStatus st;
     savestate_get_status(&st);
@@ -287,21 +476,50 @@ void input_movie_begin_frame(void) {
             exit(0);
         }
     }
+    /* Test hook (headless): at this boundary since launch, go back
+     * s_rewind_steps Rewind snapshots, as F8 + Left + Cross would. Headless
+     * runs without the debug host layer take no snapshots by themselves. */
+    if ((s_rewind_at >= 0 && s_mode == MODE_RECORD) || s_rewind_capture) {
+        psx_rewind_note_frame();
+        if ((long)s_boundaries == s_rewind_at && psx_rewind_toggle()) {
+            psx_rewind_move(-s_rewind_steps);
+            if (!psx_rewind_accept()) (void)psx_rewind_cancel();
+        }
+    }
     if (s_mode == MODE_OFF) return;
     s_noted = 0;
     PSXSavestateStatus st;
     savestate_get_status(&st);
-    if (st.generation == s_last_gen) return;
+    if (st.generation == s_last_gen) {
+        if (s_mode == MODE_RECORD && s_restored) {
+            s_restored = 0;                  /* no savestate load: a Rewind */
+            if (s_out && s_started) record_on_rewind();
+        }
+        if (s_mode == MODE_RECORD && s_out && s_started) cyc_note(s_frame, psx_get_cycle_count());
+        if (s_mode == MODE_REPLAY && s_started && !s_ev_waiting && s_next_event < s_nevents &&
+            s_events[s_next_event].frame <= s_frame) {
+            /* Keep-mode Rewind event: the machine before this frame is that
+             * file. Frames stand still until its load is done. */
+            if (savestate_request_load_file(s_events[s_next_event].path)) {
+                s_ev_waiting = 1;
+                s_ev_frame = s_events[s_next_event].frame;
+            } else {
+                host_osd_push("Replay: cannot load a Rewind state of the movie", 3000);
+                s_next_event = s_nevents;
+            }
+        }
+        return;
+    }
     s_last_gen = st.generation;
+    s_restored = 0;                          /* a savestate load, not a Rewind */
     if (s_mode == MODE_RECORD) {
-        if (st.last_load) {
-            /* Another state replaced the machine: the movie no longer
-             * describes what runs. */
-            if (st.last_ok) record_stop("Recording stopped: state loaded");
-        } else if (s_rec_pending) {
+        if (st.last_load && s_rec_pending == 2) {
+            /* The start state is back: recording and replay both run from a
+             * loaded machine (a cold-booted one runs differently: e.g. the
+             * CD is accelerated after a load), so the movie replays exact. */
             s_rec_pending = 0;
             if (!st.last_ok) {
-                host_osd_push("Recording failed: cannot save the start state", 3000);
+                host_osd_push("Recording failed: cannot reload the start state", 3000);
                 return;
             }
             record_open();
@@ -311,13 +529,68 @@ void input_movie_begin_frame(void) {
             }
             s_started = 1;
             s_frame = 0;
-            host_osd_push("Recording input", 2000);
+            host_osd_push(s_rw_mode == RW_KEEP ? "Recording input (Rewind: keep input)"
+                                               : "Recording input (Rewind: delete input)", 2000);
+        } else if (st.last_load) {
+            /* Another state replaced the machine: the movie no longer
+             * describes what runs. */
+            if (st.last_ok) record_stop("Recording stopped: state loaded");
+            /* PSX_INPUT_RECORD_AFTER_LOAD: the first state loaded starts a
+             * recording, as F1 pressed right then would. */
+            if (s_record_after_load && st.last_ok && !s_out && !s_rec_pending) {
+                s_record_after_load = 0;
+                input_movie_toggle_record();
+            }
+        } else if (s_rw_save_pending) {
+            /* Keep: the post-Rewind machine is saved; it stands for the
+             * machine just before this frame. */
+            s_rw_save_pending = 0;
+            if (s_out && s_started) {
+                if (!st.last_ok) {
+                    record_stop("Recording stopped: cannot save the Rewind state");
+                    return;
+                }
+                RecRow r;
+                memset(&r, 0, sizeof r);
+                r.frame = s_frame;
+                r.is_state = 1;
+                snprintf(r.file, sizeof r.file, "%s", s_rw_file);
+                rec_add(&r);
+                s_rw_count++;
+                s_have_prev = 0;             /* this frame's pad is written again */
+                host_osd_push("Recording: Rewind kept, input goes on", 2000);
+            }
+        } else if (s_rec_pending == 1) {
+            /* The start state is saved; load it back (above) before frame 0. */
+            char pst[1100];
+            if (!st.last_ok) {
+                s_rec_pending = 0;
+                host_osd_push("Recording failed: cannot save the start state", 3000);
+                return;
+            }
+            snprintf(pst, sizeof pst, "%s.pst", s_rec_base);
+            if (!savestate_request_load_file(pst)) {
+                s_rec_pending = 0;
+                host_osd_push("Recording failed: cannot reload the start state", 3000);
+                return;
+            }
+            s_rec_pending = 2;
         }
     } else if (st.last_load && st.last_ok && !s_started) {   /* replay: first load only */
         s_started = 1;
         s_frame = 0;
         s_cursor = 0;
+    } else if (st.last_load && s_ev_waiting) {               /* replay: a Rewind event */
+        s_ev_waiting = 0;
+        s_next_event++;
+        if (st.last_ok) {
+            s_frame = s_ev_frame;                            /* this boundary */
+        } else {
+            host_osd_push("Replay: a Rewind state of the movie did not load", 3000);
+            s_next_event = s_nevents;
+        }
     }
+    if (s_mode == MODE_RECORD && s_out && s_started) cyc_note(s_frame, psx_get_cycle_count());
 }
 
 int input_movie_active(void) {
@@ -349,20 +622,24 @@ void input_movie_note_pad(const PsxNetPad *pad) {
     if (s_have_prev && pad_equal(pad, &s_prev)) return;
     s_prev = *pad;
     s_have_prev = 1;
-    fprintf(s_out, "%u %04X %02X %02X %02X %02X %u\n", (unsigned)s_frame,
-            (unsigned)pad->buttons, (unsigned)pad->lx, (unsigned)pad->ly,
-            (unsigned)pad->rx, (unsigned)pad->ry, (unsigned)pad->analog);
-    fflush(s_out);
+    {
+        RecRow r;
+        memset(&r, 0, sizeof r);
+        r.frame = s_frame;
+        r.pad = *pad;
+        rec_add(&r);
+    }
 }
 
 void input_movie_end_frame(void) {
     if (s_mode == MODE_OFF || !s_started) return;
+    if (s_ev_waiting) return;            /* replay: frames stand still until the load */
     if ((s_mode == MODE_REPLAY && s_frame < s_end) || (s_mode == MODE_RECORD && s_out))
         log_frame_state();
     s_frame++;
     if (s_mode == MODE_REPLAY && s_exit_at_end && s_frame >= s_end) {
         if (s_log) { fprintf(s_log, "end %u\n", (unsigned)s_frame); fclose(s_log); s_log = NULL; }
-        printf("psxrecomp: input replay finished at frame %u, exiting\n", (unsigned)s_frame);
+        printf("psxrecomp: input replay finished at frame %u, exiting (rewind snapshots %u)\n", (unsigned)s_frame, (unsigned)psx_rewind_snap_count());
         fflush(stdout);
         exit(0);
     }

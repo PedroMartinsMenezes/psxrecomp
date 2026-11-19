@@ -34,6 +34,45 @@ typedef struct HostKeyAction {
 
 static HostKeyAction s_actions[HOST_KEYMAP_ACTION_COUNT];
 
+/* Run-time binds a title sets (host_keymap_set_extra): one action per key,
+ * no modifiers, beside [KeyMap]'s binds and not saved. */
+#define HOST_KEYMAP_MAX_EXTRA 8
+typedef struct HostKeyExtra { int scancode, keycode, action; } HostKeyExtra;
+static volatile HostKeyExtra s_extra[HOST_KEYMAP_MAX_EXTRA];
+static volatile int s_nextra;
+
+void host_keymap_set_extra(int scancode, int keycode, int action) {
+    int i;
+    if (scancode <= 0 || scancode >= SDL_NUM_SCANCODES) return;
+    for (i = 0; i < s_nextra; i++)
+        if (s_extra[i].scancode == scancode) {
+            s_extra[i].action = action;
+            return;
+        }
+    if (s_nextra >= HOST_KEYMAP_MAX_EXTRA) return;
+    s_extra[s_nextra].scancode = scancode;
+    s_extra[s_nextra].keycode = keycode;
+    s_extra[s_nextra].action = action;
+    s_nextra++;
+}
+
+int host_keymap_extra_action(int scancode) {
+    int i;
+    for (i = 0; i < s_nextra; i++)
+        if (s_extra[i].scancode == scancode) return s_extra[i].action;
+    return -1;
+}
+
+static int extra_match(HostKeymapAction action, int keycode, int scancode, int mod) {
+    int i;
+    if (mod & (KMOD_CTRL | KMOD_ALT | KMOD_SHIFT)) return 0;
+    for (i = 0; i < s_nextra; i++) {
+        if (s_extra[i].action != (int)action) continue;
+        if ((scancode > 0 && s_extra[i].scancode == scancode) || s_extra[i].keycode == keycode) return 1;
+    }
+    return 0;
+}
+
 static int want_default(HostKeymapAction action) {
     return s_actions[action].count == 0 && !s_actions[action].explicit_unbound;
 }
@@ -265,7 +304,7 @@ int host_keymap_match_event(HostKeymapAction action, int keycode,
             continue;
         if (canonical_mods(mod & relevant) == canonical_mods(a->binds[i].mods)) return 1;
     }
-    return 0;
+    return extra_match(action, keycode, scancode, mod);
 }
 
 int host_keymap_match(HostKeymapAction action, int keycode, int mod) {
@@ -284,6 +323,9 @@ int host_keymap_down(HostKeymapAction action, const uint8_t *keys, int mod) {
         if (!keys[sc]) continue;
         if (canonical_mods(mod & relevant) == canonical_mods(a->binds[i].mods)) return 1;
     }
+    if (!(mod & relevant))
+        for (i = 0; i < s_nextra; i++)
+            if (s_extra[i].action == (int)action && keys[s_extra[i].scancode]) return 1;
     return 0;
 }
 

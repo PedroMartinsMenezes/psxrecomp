@@ -46,6 +46,14 @@ int host_keymap_match_event(HostKeymapAction action, int keycode,
 /* 1 if any configured bind for `action` is currently held. */
 int host_keymap_down(HostKeymapAction action, const uint8_t *keys, int mod);
 
+/* Run-time binds (a title's settings UI; any thread): `scancode` / `keycode`
+ * without modifiers also does `action` (a HostKeymapAction; < 0 = nothing),
+ * matched by host_keymap_match* / _down beside the [KeyMap] binds. One
+ * action per key, up to 8 keys; not saved to config.ini. */
+void host_keymap_set_extra(int scancode, int keycode, int action);
+/* The run-time action of `scancode`, -1 when none. */
+int  host_keymap_extra_action(int scancode);
+
 /* Format the primary bind for `action` into out (e.g. "F8", "Ctrl+R",
  * "GRAVE"). Punctuation key names are tokenized for the rewind overlay font.
  * Returns out, or "F8" / "" on empty action. Always NUL-terminates. */
