@@ -18,6 +18,32 @@ typedef struct MovieRow {
     PsxNetPad pad;
 } MovieRow;
 
+/* "mem <frame>[-<last>] <addr> <value> [8|16|32]": a memory input. Replay
+ * writes <value> (hex, little-endian, <bits> wide, 32 by default) into main
+ * RAM at <addr> (hex, any KSEG alias) at the start of each frame from
+ * <frame> to <last> (one frame without "-<last>"), before the game runs it,
+ * as a GameShark code would but at fixed movie frames: so an event can be
+ * reached from a state near it (a finish line crossed, a flag set) and
+ * replays the same everywhere. Data only: code the recompiler compiled is
+ * not affected by a RAM write. Hand-written; a recording writes none. */
+typedef struct MemRow {
+    uint32_t first, last;
+    uint32_t addr, value;
+    int bytes;
+} MemRow;
+static MemRow *s_mem = NULL;
+static size_t s_nmem = 0;
+
+static void mem_apply(uint32_t frame) {
+    for (size_t i = 0; i < s_nmem && g_psx_ram; i++) {
+        const MemRow *m = &s_mem[i];
+        if (frame < m->first || frame > m->last) continue;
+        const uint32_t a = m->addr & 0x1FFFFFu;          /* 2 MB, mirrors folded */
+        for (int b = 0; b < m->bytes && a + (uint32_t)b < 0x200000u; b++)
+            g_psx_ram[a + (uint32_t)b] = (uint8_t)(m->value >> (8 * b));
+    }
+}
+
 enum { MODE_OFF = 0, MODE_RECORD = 1, MODE_REPLAY = 2 };
 
 static int s_inited = 0;
@@ -342,6 +368,32 @@ static void replay_load(void) {
         unsigned fr, bt, lx = 0x80, ly = 0x80, rx = 0x80, ry = 0x80, ty = 0;
         char file[512];
         if (sscanf(p, "end %u", &fr) == 1) { s_end = fr; continue; }
+        if (strncmp(p, "mem ", 4) == 0) {
+            unsigned first, last, addr, value, bits = 32;
+            int used = 0;
+            if (sscanf(p + 4, "%u-%u %x %x%n", &first, &last, &addr, &value, &used) == 4) {
+            } else if (sscanf(p + 4, "%u %x %x%n", &first, &addr, &value, &used) == 3) {
+                last = first;
+            } else {
+                fprintf(stderr, "psxrecomp: input replay: bad mem row: %s", p);
+                continue;
+            }
+            sscanf(p + 4 + used, "%u", &bits);
+            if ((bits != 8 && bits != 16 && bits != 32) || last < first) {
+                fprintf(stderr, "psxrecomp: input replay: bad mem row: %s", p);
+                continue;
+            }
+            MemRow *nm = (MemRow *)realloc(s_mem, (s_nmem + 1) * sizeof *nm);
+            if (!nm) break;
+            s_mem = nm;
+            s_mem[s_nmem].first = first;
+            s_mem[s_nmem].last = last;
+            s_mem[s_nmem].addr = addr;
+            s_mem[s_nmem].value = value;
+            s_mem[s_nmem].bytes = (int)bits / 8;
+            s_nmem++;
+            continue;
+        }
         if (sscanf(p, "state %u %511s", &fr, file) == 2) {
             /* Keep-mode Rewind: <file> is beside the movie. */
             StateEvent *ne = (StateEvent *)realloc(s_events, (s_nevents + 1) * sizeof *ne);
@@ -375,6 +427,9 @@ static void replay_load(void) {
     }
     fclose(f);
     if (!s_end && s_nrows) s_end = s_rows[s_nrows - 1].frame + 1;
+    if (!s_end)                                  /* only memory inputs */
+        for (size_t i = 0; i < s_nmem; i++)
+            if (s_mem[i].last + 1 > s_end) s_end = s_mem[i].last + 1;
 
     /* v2 movies carry their start state beside them: <movie>.pst. */
     {
@@ -445,8 +500,8 @@ void input_movie_init(void) {
         snprintf(s_path, sizeof s_path, "%s", rep);
         s_mode = MODE_REPLAY;
         replay_load();
-        printf("psxrecomp: input replay %s (%u rows, %u Rewind states, %u frames)%s%s\n",
-               s_path, (unsigned)s_nrows, (unsigned)s_nevents, (unsigned)s_end,
+        printf("psxrecomp: input replay %s (%u rows, %u Rewind states, %u memory inputs, %u frames)%s%s\n",
+               s_path, (unsigned)s_nrows, (unsigned)s_nevents, (unsigned)s_nmem, (unsigned)s_end,
                s_replay_state[0] ? ", start state " : "", s_replay_state);
     } else if (rec && *rec) {
         snprintf(s_path, sizeof s_path, "%s", rec);
@@ -514,6 +569,8 @@ void input_movie_begin_frame(void) {
                 s_next_event = s_nevents;
             }
         }
+        if (s_mode == MODE_REPLAY && s_started && !s_ev_waiting && s_frame < s_end)
+            mem_apply(s_frame);              /* the movie's memory inputs */
         return;
     }
     s_last_gen = st.generation;
@@ -597,6 +654,8 @@ void input_movie_begin_frame(void) {
         }
     }
     if (s_mode == MODE_RECORD && s_out && s_started) cyc_note(s_frame, psx_get_cycle_count());
+    if (s_mode == MODE_REPLAY && s_started && !s_ev_waiting && s_frame < s_end)
+        mem_apply(s_frame);                  /* frame 0, right after the load */
 }
 
 int input_movie_active(void) {
