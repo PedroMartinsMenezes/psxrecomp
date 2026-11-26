@@ -25,6 +25,13 @@ void psx_host_pause_pop(void);
 int  psx_host_pause_depth(void);
 const char *psx_host_pause_reason(void);
 void psx_host_pause_set_refuse_probe(PsxHostPauseRefuseFn fn);
+/* Ends the pause the user took -- the Pause hotkey's ([Paused]) or the one a
+ * replay's end enters ([Replay Finished]) -- at the pause loop's next turn,
+ * as the key that ends it would; other pause owners are left alone. A
+ * title's UI acting on the running game (e.g. a replay started from a tool
+ * window, whose request the emulation thread only takes once it runs). Any
+ * thread; nothing when no such pause is held. */
+void psx_host_pause_release_user(void);
 /* 1 while the host's active pause ([KeyMap] ActivePause) replays one kept
  * frame over and over (main.cpp). A title's free camera or other view-only
  * mod acts only then. Emulation thread. */

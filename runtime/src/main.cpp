@@ -8800,6 +8800,9 @@ static bool host_pause_event(const SDL_Event& ev) {
  * push refuses under netplay (the refusal probe), so a peer never stalls the
  * session. Other pause owners (overlay, debug) nest independently. */
 static bool g_hotkey_pause_held = false;
+/* psx_host_pause_release_user (any thread): taken by host_pause_loop. */
+static std::atomic<bool> g_pause_release_req{false};
+extern "C" void psx_host_pause_release_user(void) { g_pause_release_req = true; }
 
 static bool hotkey_pause_key(int key, int scancode, int mod, int repeat) {
     if (repeat || !host_keymap_match_event(HOST_KEYMAP_PAUSE, key, scancode, mod))
@@ -8979,10 +8982,19 @@ static void host_pause_loop(void) {
     psx_local_mouse_reset();
     freeze_heartbeat_set_paused(1);
     psx_sdl_audio_set_paused(sdl_audio_device, 1);
+    g_pause_release_req = false;             /* a request older than this pause */
     while (psx_host_pause_depth() > 0) {
 #ifndef PSX_NO_DEBUG_TOOLS
         debug_server_poll();
 #endif
+        /* A title's UI ended the user's pause (psx_host_pause_release_user). */
+        if (g_pause_release_req.exchange(false) && g_hotkey_pause_held) {
+            psx_host_pause_pop();
+            g_hotkey_pause_held = false;
+            s_title_paused = false;
+            title_suffix_apply();
+            continue;
+        }
         SDL_Event ev;
         while (!g_headless && SDL_PollEvent(&ev)) {
             (void)psx_local_mouse_event(ev);

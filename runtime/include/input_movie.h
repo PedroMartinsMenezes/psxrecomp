@@ -98,6 +98,21 @@ void input_movie_toggle_record(void);
 /* 1 while a recording runs or its start save is staged. */
 int  input_movie_recording(void);
 
+/* Replay started at run time (a title's UI; emulation thread, e.g. a VBlank
+ * plugin): stops a recording, loads <movie> (a .txt) and its start state
+ * <movie minus extension>.pst, which a run-time replay needs, and drives P1
+ * from it from that load on, as PSX_INPUT_REPLAY would (Rewind events,
+ * memory inputs, the "Replay Finished" pause at its end). Another call
+ * replaces the movie. When it has ended, or after _stop_replay, the run goes
+ * back to what it was: recording armed again with PSX_INPUT_RECORD's path
+ * (F1), else no movie. 0 = not started (the reason on the OSD). */
+int  input_movie_start_replay(const char *movie);
+/* Ends a run-time replay at once: P1 live again. */
+void input_movie_stop_replay(void);
+/* The replay (input_movie_replay_state's value, 0 none): its movie path, the
+ * frame it is at and its end frame. */
+int  input_movie_replay_info(char *path, int cap, uint32_t *frame, uint32_t *end);
+
 /* Automated test harness, all optional (meant for headless A/B runs):
  *   PSX_UNTHROTTLED=1      no wall-clock pacing: run as fast as the host
  *                          can. Guest time is cycle-counted, so emulation

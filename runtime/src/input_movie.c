@@ -97,6 +97,9 @@ static StateEvent *s_events = NULL;  /* keep-mode "state" rows             */
 static size_t s_nevents = 0, s_next_event = 0;
 static int s_ev_waiting = 0;         /* an event's load staged, not done   */
 static uint32_t s_ev_frame = 0;
+/* replay started at run time (input_movie_start_replay) */
+static int s_rt_replay = 0;          /* this replay was started at run time */
+static char s_rt_rec_path[1024];     /* PSX_INPUT_RECORD, given back after it */
 
 /* automated test harness (headless A/B runs) */
 static int s_unthrottled = 0;    /* PSX_UNTHROTTLED: no wall-clock pacing   */
@@ -326,9 +329,13 @@ int input_movie_rewind_keep(void) {
     return s_rw_mode == RW_KEEP;
 }
 
+static void rt_replay_back_to_record(void);
+
 void input_movie_toggle_record(void) {
     char pst[1100];
     if (!s_inited) input_movie_init();
+    /* A run-time replay that has ended gives the recording back. */
+    if (s_mode == MODE_REPLAY && s_rt_replay && s_started && s_frame >= s_end) rt_replay_back_to_record();
     if (s_mode == MODE_REPLAY) {
         host_osd_push("Recording is off while a movie replays", 2500);
         return;
@@ -445,6 +452,87 @@ static void replay_load(void) {
         if (st) fclose(st);
         else s_replay_state[0] = '\0';
     }
+}
+
+/* The loaded movie forgotten (rows, memory inputs, Rewind events). */
+static void replay_clear(void) {
+    free(s_rows); s_rows = NULL; s_nrows = s_cap = s_cursor = 0;
+    free(s_mem); s_mem = NULL; s_nmem = 0;
+    free(s_events); s_events = NULL; s_nevents = s_next_event = 0;
+    s_ev_waiting = 0;
+    s_end = 0;
+    s_replay_state[0] = '\0';
+    s_replay_state_done = 0;
+}
+
+/* After a run-time replay: the mode the run had (recording armed with its
+ * PSX_INPUT_RECORD path, else off). */
+static void rt_replay_back_to_record(void) {
+    replay_clear();
+    s_rt_replay = 0;
+    s_started = 0;
+    s_frame = 0;
+    if (s_rt_rec_path[0]) {
+        snprintf(s_path, sizeof s_path, "%s", s_rt_rec_path);
+        s_mode = MODE_RECORD;
+    } else {
+        s_path[0] = '\0';
+        s_mode = MODE_OFF;
+    }
+}
+
+int input_movie_start_replay(const char *movie) {
+    char msg[160];
+    const char *name;
+    if (!s_inited) input_movie_init();
+    if (!movie || !movie[0] || strlen(movie) >= sizeof s_path) return 0;
+    if (s_rec_pending || s_rw_save_pending) {
+        host_osd_push("Replay: a recording is starting, try again", 2500);
+        return 0;
+    }
+    if (s_out) record_stop("Recording stopped: a replay starts");
+    if (s_mode == MODE_RECORD) snprintf(s_rt_rec_path, sizeof s_rt_rec_path, "%s", s_path);
+    else if (!s_rt_replay) s_rt_rec_path[0] = '\0';
+    replay_clear();
+    snprintf(s_path, sizeof s_path, "%s", movie);
+    s_mode = MODE_REPLAY;
+    s_rt_replay = 1;
+    s_started = 0;
+    s_frame = 0;
+    replay_load();
+    name = strrchr(s_path, '/');
+    if (strrchr(s_path, '\\') > name) name = strrchr(s_path, '\\');
+    name = name ? name + 1 : s_path;
+    if (!s_end || !s_replay_state[0] || !savestate_request_load_file(s_replay_state)) {
+        snprintf(msg, sizeof msg, "Replay: %s %s", name,
+                 !s_end ? "has no input" : !s_replay_state[0] ? "has no start state (.pst)" : "cannot load its start state");
+        rt_replay_back_to_record();
+        host_osd_push(msg, 3000);
+        return 0;
+    }
+    s_replay_state_done = 1;
+    {
+        PSXSavestateStatus st;
+        savestate_get_status(&st);
+        s_last_gen = st.generation;      /* the start state's load starts it */
+    }
+    snprintf(msg, sizeof msg, "Replay: %s (%u frames)", name, (unsigned)s_end);
+    host_osd_push(msg, 2500);
+    return 1;
+}
+
+void input_movie_stop_replay(void) {
+    if (!s_inited || s_mode != MODE_REPLAY || !s_rt_replay) return;
+    rt_replay_back_to_record();
+    host_osd_push("Replay stopped: P1 is live", 2000);
+}
+
+int input_movie_replay_info(char *path, int cap, uint32_t *frame, uint32_t *end) {
+    const int st = input_movie_replay_state();
+    if (path && cap > 0) snprintf(path, (size_t)cap, "%s", st ? s_path : "");
+    if (frame) *frame = st && s_started ? s_frame : 0;
+    if (end) *end = st ? s_end : 0;
+    return st;
 }
 
 void input_movie_init(void) {
@@ -643,6 +731,10 @@ void input_movie_begin_frame(void) {
         s_started = 1;
         s_frame = 0;
         s_cursor = 0;
+    } else if (st.last_load && !st.last_ok && !s_started && s_rt_replay) {
+        rt_replay_back_to_record();                          /* its start state did not load */
+        host_osd_push("Replay: its start state did not load", 3000);
+        return;
     } else if (st.last_load && s_ev_waiting) {               /* replay: a Rewind event */
         s_ev_waiting = 0;
         s_next_event++;
