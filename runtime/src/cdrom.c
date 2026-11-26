@@ -710,6 +710,10 @@ static int irq_present_rem_cycles(void) {
     return cycles_until_due(cdrom_irq_present_due);
 }
 
+/* SetSession (0x12): the session asked for is not on the disc, so its
+ * second response is INT5 0x40 instead of INT2 (single-session images). */
+static int s_setsession_missing = 0;
+
 static void pending_arm(uint8_t cmd, int latency_cycles, int phase) {
     if (latency_cycles < 0) latency_cycles = 0;
     pending.cmd = cmd;
@@ -2477,6 +2481,48 @@ static void exec_command(uint8_t cmd) {
         }
         break;
 
+    case 0x12: { /* SetSession(session) */
+        /* PSX-SPX (CDROM Controller Command Summary / SetSession): INT3(stat)
+         * then, once the drive has sought to the session, INT2(stat). No
+         * parameter = INT5 "wrong number of parameters" (0x20); session 0 =
+         * INT5 "invalid parameter" (0x10) at once; a session the disc does
+         * not have = INT3 and then INT5 with 0x40 after the seek. The images
+         * this runtime mounts (cue / bin, CHD) are single-session: session 1
+         * is the only one. Psy-Q CdGetToc2 sends SetSession(1) before GetTN
+         * and gives up (0 tracks) when it fails. Like a seek, it stops a read
+         * or CD-DA play. */
+        if (!has_disc()) {
+            response_push(stat_reg | CDSTAT_ERROR);
+            response_push(0x80);
+            set_irq(CDIRQ_ERROR);
+            break;
+        }
+        if (param_count < 1) {
+            response_push(stat_reg | CDSTAT_ERROR);
+            response_push(0x20);
+            set_irq(CDIRQ_ERROR);
+            break;
+        }
+        if (param_fifo[0] == 0) {
+            response_push(stat_reg | CDSTAT_ERROR);
+            response_push(0x10);
+            set_irq(CDIRQ_ERROR);
+            break;
+        }
+        s_setsession_missing = param_fifo[0] != 1;
+        ++s_stream_generation;
+        stop_read_stream();
+        xa_reset_decode();
+        spu_cd_audio_reset();
+        stop_cdda_playback();
+        stat_reg &= ~(CDSTAT_READ | CDSTAT_PLAY);
+        stat_reg |= CDSTAT_SEEK;
+        response_push(stat_reg);
+        set_irq(CDIRQ_ACK);
+        pending_arm(0x12, seek_complete_delay_cycles(), 1);
+        break;
+    }
+
     case 0x1A: /* GetID */
         /* GetID always sends INT3 (ACK) first, then a pending
          * second response: INT2 (COMPLETE) with disc ID if present,
@@ -2614,6 +2660,19 @@ static void process_pending(uint32_t cycles) {
     setloc_pending = 0;
         response_push(stat_reg);
         set_irq(CDIRQ_COMPLETE);
+        fire_cdrom_irq();
+        break;
+
+    case 0x12: /* SetSession complete */
+        stat_reg &= ~CDSTAT_SEEK;
+        if (s_setsession_missing) {
+            response_push(stat_reg | CDSTAT_ERROR);
+            response_push(0x40);
+            set_irq(CDIRQ_ERROR);
+        } else {
+            response_push(stat_reg);
+            set_irq(CDIRQ_COMPLETE);
+        }
         fire_cdrom_irq();
         break;
 
