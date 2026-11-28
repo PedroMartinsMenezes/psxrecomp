@@ -129,6 +129,18 @@ int  input_movie_replay_info(char *path, int cap, uint32_t *frame, uint32_t *end
  *          PSX_REPLAY_LOG=a.log PSX_REPLAY_EXIT=1 game.exe --headless */
 int  input_movie_unthrottled(void);
 
+/* Active pause during a replay (main.cpp allows it only from the user's
+ * pause): savestate.c tells the capture of the kept machine and each restore
+ * of it; the replay's position (frame, row, Rewind events) is noted at the
+ * capture and put back at every restore, so the pause's turns replay the kept
+ * frame with the movie's pad and leaving it goes on from there. main.cpp
+ * tells the pause on / off (_set); the restore after off ends the hold.
+ * _held: 1 from the capture to that last restore. */
+void input_movie_active_pause_set(int on);
+void input_movie_active_pause_captured(void);
+void input_movie_active_pause_restored(void);
+int  input_movie_active_pause_held(void);
+
 #ifdef __cplusplus
 }
 #endif

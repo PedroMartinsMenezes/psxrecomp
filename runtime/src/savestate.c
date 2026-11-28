@@ -7,6 +7,7 @@
  * restores the full machine then unwinds to the scheduler and re-dispatches. */
 
 #include "savestate.h"
+#include "input_movie.h"
 #include "mod_netplay.h"
 #include "mod_snapshot.h"
 #include "boot_state.h"
@@ -1091,6 +1092,7 @@ static void active_pause_poll(CPUState* cpu, uint32_t resume_pc) {
             gpu_get_display_info(&di);
             s_ap_display_x = di.display_x;
             s_ap_display_y = di.display_y;
+            input_movie_active_pause_captured();   /* a replay holds its frame */
         }
         return;
     }
@@ -1106,6 +1108,7 @@ static void active_pause_poll(CPUState* cpu, uint32_t resume_pc) {
         interrupts_resync_after_restore();
         interrupts_set_cycles_since_vblank(s_ap_csv);
         psx_frontend_on_rb_snap_loaded();
+        input_movie_active_pause_restored();        /* a replay's held frame */
         gpu_vblank_release_present_flush_guard();
         gpu_vblank_clear_deferred_present();
         g_psx_savestate_pending = s_save_pending >= 0 || s_load_pending >= 0;

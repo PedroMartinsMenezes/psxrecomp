@@ -97,6 +97,7 @@ static StateEvent *s_events = NULL;  /* keep-mode "state" rows             */
 static size_t s_nevents = 0, s_next_event = 0;
 static int s_ev_waiting = 0;         /* an event's load staged, not done   */
 static uint32_t s_ev_frame = 0;
+static int s_ap_held = 0;            /* an active pause holds the position  */
 /* replay started at run time (input_movie_start_replay) */
 static int s_rt_replay = 0;          /* this replay was started at run time */
 static char s_rt_rec_path[1024];     /* PSX_INPUT_RECORD, given back after it */
@@ -335,7 +336,7 @@ void input_movie_toggle_record(void) {
     char pst[1100];
     if (!s_inited) input_movie_init();
     /* A run-time replay that has ended gives the recording back. */
-    if (s_mode == MODE_REPLAY && s_rt_replay && s_started && s_frame >= s_end) rt_replay_back_to_record();
+    if (s_mode == MODE_REPLAY && s_started && s_frame >= s_end) rt_replay_back_to_record();
     if (s_mode == MODE_REPLAY) {
         host_osd_push("Recording is off while a movie replays", 2500);
         return;
@@ -522,7 +523,7 @@ int input_movie_start_replay(const char *movie) {
 }
 
 void input_movie_stop_replay(void) {
-    if (!s_inited || s_mode != MODE_REPLAY || !s_rt_replay) return;
+    if (!s_inited || s_mode != MODE_REPLAY) return;
     rt_replay_back_to_record();
     host_osd_push("Replay stopped: P1 is live", 2000);
 }
@@ -591,6 +592,12 @@ void input_movie_init(void) {
         printf("psxrecomp: input replay %s (%u rows, %u Rewind states, %u memory inputs, %u frames)%s%s\n",
                s_path, (unsigned)s_nrows, (unsigned)s_nevents, (unsigned)s_nmem, (unsigned)s_end,
                s_replay_state[0] ? ", start state " : "", s_replay_state);
+        /* A replay stopped or ended gives PSX_INPUT_RECORD's recording back,
+         * as a run-time replay does (rt_replay_back_to_record). */
+        if (rec && *rec) {
+            snprintf(s_rt_rec_path, sizeof s_rt_rec_path, "%s", rec);
+            atexit(record_close);
+        }
     } else if (rec && *rec) {
         snprintf(s_path, sizeof s_path, "%s", rec);
         s_mode = MODE_RECORD;
@@ -796,7 +803,8 @@ void input_movie_note_pad(const PsxNetPad *pad) {
 void input_movie_end_frame(void) {
     if (s_mode == MODE_OFF || !s_started) return;
     if (s_ev_waiting) return;            /* replay: frames stand still until the load */
-    if ((s_mode == MODE_REPLAY && s_frame < s_end) || (s_mode == MODE_RECORD && s_out))
+    if (((s_mode == MODE_REPLAY && s_frame < s_end) || (s_mode == MODE_RECORD && s_out)) &&
+        !s_ap_held)
         log_frame_state();
     s_frame++;
     if (s_mode == MODE_REPLAY && s_exit_at_end && s_frame >= s_end) {
@@ -805,6 +813,44 @@ void input_movie_end_frame(void) {
         fflush(stdout);
         exit(0);
     }
+}
+
+/* Active pause during a replay (main.cpp, entered from the user's pause):
+ * the kept machine is a mid-frame snapshot, and every turn and the final
+ * restore put it back. The movie's position goes back with it, so each turn
+ * replays the same frame with the movie's pad and leaving the pause goes on
+ * exactly where it was. Turns are not written to PSX_REPLAY_LOG. */
+static uint32_t s_ap_frame = 0;
+static size_t s_ap_cursor = 0, s_ap_next_event = 0;
+static int s_ap_ev_waiting = 0;
+static int s_ap_on = 0;              /* the host's active pause is on        */
+
+void input_movie_active_pause_set(int on) {
+    s_ap_on = on ? 1 : 0;
+    if (on) s_ap_held = 0;           /* noted again at this pause's capture */
+}
+
+void input_movie_active_pause_captured(void) {
+    s_ap_held = 0;
+    if (!s_ap_on || s_mode != MODE_REPLAY || !s_started) return;
+    s_ap_held = 1;
+    s_ap_frame = s_frame;
+    s_ap_cursor = s_cursor;
+    s_ap_next_event = s_next_event;
+    s_ap_ev_waiting = s_ev_waiting;
+}
+
+void input_movie_active_pause_restored(void) {
+    if (!s_ap_held) return;
+    s_frame = s_ap_frame;
+    s_cursor = s_ap_cursor;
+    s_next_event = s_ap_next_event;
+    s_ev_waiting = s_ap_ev_waiting;
+    if (!s_ap_on) s_ap_held = 0;     /* the last restore: the replay goes on */
+}
+
+int input_movie_active_pause_held(void) {
+    return s_ap_held;
 }
 
 int input_movie_unthrottled(void) {

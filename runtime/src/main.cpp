@@ -8870,14 +8870,17 @@ static void active_pause_turn_reset(void) {
     g_ap_marked = false;
 }
 
-static void active_pause_toggle(void) {
+/* from_pause: the key came from the user's pause (Escape). A replay takes the
+ * active pause only from there: the movie then holds its frame for the
+ * pause's turns (input_movie_active_pause_*) and goes on from it after. */
+static void active_pause_toggle(bool from_pause = false) {
     if (!g_active_pause) {
         if (psx_netplay_active()) {
             host_osd_push("Active pause is unavailable in this game mode.", 1500);
             return;
         }
-        if (input_movie_active() && !input_movie_recording()) {
-            host_osd_push("Active pause is off while a movie replays", 2000);
+        if (input_movie_active() && !input_movie_recording() && !from_pause) {
+            host_osd_push("Replay: pause first (Escape), then the active pause", 2000);
             return;
         }
         if (input_movie_recording()) input_movie_toggle_record();  /* stops it */
@@ -8886,6 +8889,7 @@ static void active_pause_toggle(void) {
             return;
         }
         g_active_pause = true;
+        input_movie_active_pause_set(1);
         g_ap_restore_after_present = false;
         g_ap_mod_marks = false;
         active_pause_turn_reset();
@@ -8894,6 +8898,7 @@ static void active_pause_toggle(void) {
         if (window_fullscreen()) host_osd_push("Active pause", 1500);
     } else {
         g_active_pause = false;
+        input_movie_active_pause_set(0);
         g_ap_restore_after_present = false;
         /* Resume from the kept frame, as the pause found it. */
         if (savestate_active_captured()) savestate_active_restore_request();
@@ -8911,12 +8916,13 @@ static bool active_pause_key(int key, int scancode, int mod, int repeat) {
     if (repeat || !host_keymap_match_event(HOST_KEYMAP_ACTIVE_PAUSE, key, scancode, mod))
         return false;
     /* Enter from the plain pause: leave it for the active one. */
+    const bool from_pause = g_hotkey_pause_held;
     if (g_hotkey_pause_held) {
         psx_host_pause_pop();
         g_hotkey_pause_held = false;
         s_title_paused = false;
     }
-    active_pause_toggle();
+    active_pause_toggle(from_pause);
     return true;
 }
 
@@ -9007,6 +9013,22 @@ static void host_pause_loop(void) {
                 continue;
             }
             if (g_hotkey_pause_held && hotkey_pause_event(ev)) continue;
+            /* Backspace in the user's pause of a running replay: the replay
+             * stops and the game goes on from here with P1 live. */
+            if (g_hotkey_pause_held && ev.type == SDL_KEYDOWN && !ev.key.repeat &&
+#if defined(PSX_SDL3)
+                ev.key.key == SDLK_BACKSPACE &&
+#else
+                ev.key.keysym.sym == SDLK_BACKSPACE &&
+#endif
+                input_movie_replay_state() == 1) {
+                input_movie_stop_replay();
+                psx_host_pause_pop();
+                g_hotkey_pause_held = false;
+                s_title_paused = false;
+                title_suffix_apply();
+                continue;
+            }
             if (g_hotkey_pause_held && ev.type == SDL_KEYDOWN) {
 #if defined(PSX_SDL3)
                 if (active_pause_key((int)ev.key.key, (int)ev.key.scancode,
@@ -9032,7 +9054,9 @@ static void host_pause_loop(void) {
         starvation_watchdog_heartbeat();
         SDL_Delay(g_headless ? 1 : 8);
     }
-    psx_sdl_audio_set_paused(sdl_audio_device, 0);
+    /* Left for the active pause (Enter): its audio stays paused, or the
+     * replayed frame's sound loops as a buzz. */
+    if (!g_active_pause) psx_sdl_audio_set_paused(sdl_audio_device, 0);
     freeze_heartbeat_set_paused(0);
     /* Resume the way a savestate load does: the pacer's deadline is now in
      * the past, and without a re-anchor it pays the pause back as up to ~12
@@ -9944,7 +9968,9 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
         /* A replay that just ended pauses (windowed): "Replay Finished" in the
          * title until a key goes on with P1 live. The pad of this boundary was
          * the movie's last row, so nothing live reached the game yet. */
-        {
+        /* Not in the active pause: its turns may run past the movie's last
+         * frame, and the restores take the replay back before it. */
+        if (!g_active_pause) {
             static bool replay_ended = false;
             const bool ended = input_movie_replay_state() == 2;
             if (ended && !replay_ended && !g_headless && !g_hotkey_pause_held &&
