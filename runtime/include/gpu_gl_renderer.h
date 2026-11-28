@@ -429,6 +429,13 @@ typedef struct {
     float   lift[4];          /* decal: plane normal xyz, lift distance        */
 } GlHostVertex;
 typedef struct { int32_t texture; uint32_t first, count; int32_t blend, layer; } GlHostBatch;
+/* Host-only 2D debug lines from a title, drawn at every present over the
+ * game image (after the wireframe overlay, under the OSD), OpenGL only. n
+ * segments: xy holds x0 y0 x1 y1 each, in display-normalized coordinates
+ * (0..1 across the game picture, y down), rgba one colour each (0xAABBGGRR).
+ * Replaces the previous set; n = 0 clears. Any thread. At most 4096. */
+void gl_renderer_overlay_lines_set(const float *xy, const uint32_t *rgba, uint32_t n);
+
 void gl_renderer_host_scene_show_lines(int on);
 int  gl_renderer_host_scene_set(const GlHostVertex* v, uint32_t nverts,
                                 const GlHostBatch* b, uint32_t nbatches,

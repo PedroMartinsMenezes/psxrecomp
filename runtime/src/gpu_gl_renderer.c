@@ -10828,16 +10828,9 @@ int gl_renderer_window_to_display(float fx, float fy, float *dx, float *dy) {
     return 1;
 }
 
-static void gl_draw_wireframe_overlay(int ww, int wh) {
-    const GpuWireEdge *e = NULL;
-    const uint32_t n = gpu_wireframe_edges(&e);
-    GpuDisplayInfo di;
-    int lx, ly, lw, lh;
-    s_last_ww = ww; s_last_wh = wh;
-    gpu_pick_presented();                 /* the picker: what is on screen now */
-    if (!n || !e || s_wf_failed) return;
-    gpu_get_display_info(&di);
-    if (di.width == 0 || di.height == 0) return;
+/* The wireframe overlay's line program (also the title's overlay lines). */
+static int gl_wireframe_program_ready(void) {
+    if (s_wf_failed) return 0;
     if (!s_wf_prog) {
         static const char *vs =
             "#version 330\n"
@@ -10849,7 +10842,7 @@ static void gl_draw_wireframe_overlay(int ww, int wh) {
             "out vec4 oColor;\n"
             "void main() { oColor = uColor; }\n";
         s_wf_prog = build_program(vs, fs);
-        if (!s_wf_prog) { s_wf_failed = 1; return; }
+        if (!s_wf_prog) { s_wf_failed = 1; return 0; }
         s_wf_uColor = p_glGetUniformLocation(s_wf_prog, "uColor");
         p_glGenVertexArrays(1, &s_wf_vao);
         p_glGenBuffers(1, &s_wf_vbo);
@@ -10859,6 +10852,20 @@ static void gl_draw_wireframe_overlay(int ww, int wh) {
         p_glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 2 * sizeof(float), (void *)0);
         p_glBindVertexArray(0);
     }
+    return 1;
+}
+
+static void gl_draw_wireframe_overlay(int ww, int wh) {
+    const GpuWireEdge *e = NULL;
+    const uint32_t n = gpu_wireframe_edges(&e);
+    GpuDisplayInfo di;
+    int lx, ly, lw, lh;
+    s_last_ww = ww; s_last_wh = wh;
+    gpu_pick_presented();                 /* the picker: what is on screen now */
+    if (!n || !e || s_wf_failed) return;
+    gpu_get_display_info(&di);
+    if (di.width == 0 || di.height == 0) return;
+    if (!gl_wireframe_program_ready()) return;
     if (s_wf_cap < (size_t)n * 4u) {
         float *nv = (float *)realloc(s_wf_verts, (size_t)n * 4u * sizeof(float));
         if (!nv) return;
@@ -10905,6 +10912,79 @@ static void gl_draw_wireframe_overlay(int ww, int wh) {
     p_glBufferData(PSXGL_ARRAY_BUFFER, (GLsizeiptr)((size_t)m * 4u * sizeof(float)),
                    s_wf_verts, PSXGL_STREAM_DRAW);
     glDrawArrays(GL_LINES, 0, (GLsizei)(m * 2u));
+    p_glBindVertexArray(0);
+    p_glBindBuffer(PSXGL_ARRAY_BUFFER, 0);
+    p_glUseProgram(0);
+    glDisable(GL_BLEND);
+    glViewport(0, 0, ww, wh);
+}
+
+/* ---- Title overlay lines (gl_renderer_overlay_lines_set) -----------------
+ * Segments in display-normalized coordinates, one colour each, set by a
+ * title (any thread) and drawn at every present over the game image, after
+ * the wireframe overlay. Two buffers: the writer fills the one not published
+ * and publishes it; a reader that overlaps two writes may see one torn frame
+ * (debug guides only). */
+#define OVL_MAX_SEGS 4096
+typedef struct {
+    uint32_t n;
+    float    xy[OVL_MAX_SEGS * 4];
+    uint32_t rgba[OVL_MAX_SEGS];
+} OvlLines;
+static OvlLines s_ovl[2];
+static volatile int s_ovl_cur = 0;
+
+void gl_renderer_overlay_lines_set(const float *xy, const uint32_t *rgba, uint32_t n) {
+    const int w = 1 - s_ovl_cur;
+    OvlLines *o = &s_ovl[w];
+    if (n > OVL_MAX_SEGS) n = OVL_MAX_SEGS;
+    if (n && xy && rgba) {
+        memcpy(o->xy, xy, (size_t)n * 4u * sizeof(float));
+        memcpy(o->rgba, rgba, (size_t)n * sizeof(uint32_t));
+    } else {
+        n = 0;
+    }
+    o->n = n;
+    s_ovl_cur = w;
+}
+
+static void gl_draw_overlay_lines(int ww, int wh) {
+    const OvlLines *o = &s_ovl[s_ovl_cur];
+    const uint32_t n = o->n;
+    int lx, ly, lw, lh;
+    static float v[OVL_MAX_SEGS * 4];
+    if (!n || !gl_wireframe_program_ready()) return;
+    for (uint32_t i = 0; i < n * 4u; i += 2) {
+        v[i]     = o->xy[i] * 2.0f - 1.0f;
+        v[i + 1] = 1.0f - o->xy[i + 1] * 2.0f;
+    }
+    letterbox_rect(ww, wh, &lx, &ly, &lw, &lh);
+    p_glBindFramebuffer(PSXGL_DRAW_FRAMEBUFFER, 0);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_STENCIL_TEST);
+    glDisable(GL_DEPTH_TEST);
+    glEnable(GL_BLEND);
+    if (p_glBlendEquationSeparate)
+        p_glBlendEquationSeparate(PSXGL_FUNC_ADD, PSXGL_FUNC_ADD);
+    p_glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glViewport(lx, ly, lw, lh);
+    glLineWidth(1.0f);
+    p_glUseProgram(s_wf_prog);
+    p_glBindVertexArray(s_wf_vao);
+    p_glBindBuffer(PSXGL_ARRAY_BUFFER, s_wf_vbo);
+    p_glBufferData(PSXGL_ARRAY_BUFFER, (GLsizeiptr)((size_t)n * 4u * sizeof(float)),
+                   v, PSXGL_STREAM_DRAW);
+    /* One draw per run of segments of the same colour. */
+    for (uint32_t i = 0; i < n;) {
+        const uint32_t c = o->rgba[i];
+        uint32_t j = i + 1;
+        while (j < n && o->rgba[j] == c) j++;
+        p_glUniform4f(s_wf_uColor, (float)(c & 0xFF) / 255.0f, (float)((c >> 8) & 0xFF) / 255.0f,
+                      (float)((c >> 16) & 0xFF) / 255.0f, (float)((c >> 24) & 0xFF) / 255.0f);
+        glDrawArrays(GL_LINES, (GLint)(i * 2u), (GLsizei)((j - i) * 2u));
+        i = j;
+    }
     p_glBindVertexArray(0);
     p_glBindBuffer(PSXGL_ARRAY_BUFFER, 0);
     p_glUseProgram(0);
@@ -11358,6 +11438,7 @@ static void gl_swap_with_osd(void) {
             gl_draw_host_scene(ww, wh);          /* host-only debug views */
             gl_draw_depth_view(ww, wh);
             gl_draw_wireframe_overlay(ww, wh);
+            gl_draw_overlay_lines(ww, wh);       /* a title's debug guides */
             psx_host_hud_draw(ww, wh);
             psx_host_overlay_draw(ww, wh);
         }
