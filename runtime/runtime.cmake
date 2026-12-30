@@ -192,6 +192,13 @@ if(CMAKE_C_COMPILER)
 endif()
 unset(_PSX_HOST_PREFIXES)
 list(REMOVE_DUPLICATES _PSX_TOOLCHAIN_PREFIX_HINTS)
+# The packs above are llvm-mingw: their SDL3 and zlib do not serve MSVC, whose
+# cl.exe cannot compile that SDL3's headers. RETCOMM_TOOLCHAIN_DIR is usually a
+# user-wide variable, so an MSVC build sees it too: drop the hints and let the
+# pinned FetchContent releases be built with the same compiler.
+if(MSVC)
+    set(_PSX_TOOLCHAIN_PREFIX_HINTS "")
+endif()
 
 # A dependency found outside the compiler's sysroot may still be unusable: the
 # toolchain will not search it, and for headers under /usr/include CMake cannot
