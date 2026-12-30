@@ -3283,6 +3283,7 @@ static void ensure_cpu(void) {
 
 /* ---- GPU primitives ------------------------------------------------------ */
 
+static int s_crack_fill = 0;           /* crack fill on (see CRACK_BIT) */
 static uint64_t s_scene_prims = 0;     /* frame_perf: scene primitives submitted (pre double-draw) */
 static uint64_t s_scene_prims_tex = 0; /* frame_perf: of which textured (vs flat geometry)         */
 static void mark_prim_dirty(const int *xs, const int *ys, int n, int textured) {
@@ -3297,6 +3298,7 @@ static void mark_prim_dirty(const int *xs, const int *ys, int n, int textured) {
      * each max edge than the integer bbox covers. Widen before clipping so the
      * pack/readback dirty rect never trails the drawn area. */
     if (s_pc_valid) { x1 += 1; y1 += 1; }
+    if (s_pc_valid && s_crack_fill) { x0 -= 2; y0 -= 2; x1 += 2; y1 += 2; }   /* its rim, mitred corners included */
     s_bdg_prims++;   /* dbg: prims seen this frame (gate is now per-prim, see bd_prim_gate) */
     if (s_ptrace_n < PTRACE_CAP) {
         PrimRec *p = &s_ptrace[s_ptrace_n++];
@@ -3812,6 +3814,87 @@ static int bcls_passes(int semi, int b3d) {
 
 #include "gl_postfx.inc"
 
+/* ---- crack fill (gl_renderer_set_crack_fill) --------------------------------
+ * Where a long polygon edge meets a subdivided neighbour (a T-junction), the
+ * game rounds the neighbour's extra vertices, so the two edges run up to about
+ * a native pixel apart and the background shows between them wherever a
+ * pixel centre falls in the crack. On the PS1 the integer vertices hid most of
+ * them; PGXP's sub-pixel ones do not, and at 1x each is a whole pixel.
+ *
+ * Every opaque batch marks the pixels it drew in stencil bit 2 (bit 0 is the
+ * mask bit, bit 1 the bloom's and the STP passes'). After it, its precise (3D)
+ * triangles are drawn again, each edge moved outward by s_crack_px native px,
+ * only onto pixels still unmarked: ones nothing has drawn since the frame's
+ * background. So a widened edge never covers a neighbour, whatever the order,
+ * and anything drawn later still draws over it (the rim leaves its pixels
+ * unmarked). The background is a fill (it clears the whole stencil) or an
+ * opaque untextured 2D polygon half the drawing area wide or more: that one
+ * unmarks. The corners keep their attributes, so the rim samples only texels
+ * the triangle itself does.
+ * Off while destination mask checking is on, whose stencil bit the rim would
+ * have to keep. The hr surface only: not the native-wide margins, nor the
+ * high-resolution window. */
+#define CRACK_BIT 0x04
+enum { CRACK_DRAWN = 0, CRACK_3D = 1, CRACK_BACKGROUND = 2 };   /* per triangle */
+static float s_crack_px = 1.0f;
+static float s_crack_buf[TEXBATCH_MAXV * TEXV];
+static uint8_t s_tb_crack[TEXBATCH_MAXV / 3];
+static int  seam_expand(float x[3], float y[3], float e, float B[3][3]);
+void gl_renderer_set_crack_fill(int on) {
+    const char *e = getenv("PSX_PGXP_CRACK_FILL");      /* 0 / 1 overrides the title */
+    const char *px = getenv("PSX_PGXP_CRACK_PX");
+    GL_RT_SYNC("set_crack_fill");
+    s_crack_fill = e && *e ? *e != '0' : on != 0;
+    if (px && *px) s_crack_px = (float)atof(px);
+}
+int gl_renderer_get_crack_fill(void) { return s_crack_fill; }
+static int crack_on(void) { return s_crack_fill && !s_mask_check; }
+
+/* The batch just drawn (its program, VAO and VBO bound): mark its pixels. */
+static void crack_mark(const uint8_t *kind, int nverts) {
+    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+    glDisable(GL_BLEND);
+    glEnable(GL_STENCIL_TEST);
+    glStencilMask(CRACK_BIT);
+    glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+    for (int i = 0, j; i < nverts / 3; i = j) {
+        const int bg = kind[i] == CRACK_BACKGROUND;
+        for (j = i + 1; j < nverts / 3 && (kind[j] == CRACK_BACKGROUND) == bg; j++) {}
+        glStencilFunc(GL_ALWAYS, bg ? 0 : CRACK_BIT, CRACK_BIT);
+        glDrawArrays(GL_TRIANGLES, i * 3, (j - i) * 3);
+    }
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+}
+/* The 3D triangles of a batch, widened, into s_crack_buf; vertices written. */
+static int crack_build(const uint8_t *kind, const float *src, int nverts, int stride) {
+    int n = 0;
+    for (int i = 0; i < nverts / 3; i++) {
+        if (kind[i] != CRACK_3D) continue;
+        const float *t = src + i * 3 * stride;
+        float x[3], y[3], B[3][3];
+        for (int k = 0; k < 3; k++) { x[k] = t[k * stride]; y[k] = t[k * stride + 1]; }
+        if (!seam_expand(x, y, s_crack_px, B)) continue;
+        float *d = s_crack_buf + n * stride;
+        memcpy(d, t, (size_t)(3 * stride) * sizeof(float));
+        for (int k = 0; k < 3; k++) { d[k * stride] = x[k]; d[k * stride + 1] = y[k]; }
+        n += 3;
+    }
+    return n;
+}
+/* Draw s_crack_buf (program and VAO bound) onto the unmarked pixels. */
+static void crack_draw(int n, int stride) {
+    p_glBufferData(PSXGL_ARRAY_BUFFER, (ptrdiff_t)(n * stride * sizeof(float)),
+                   s_crack_buf, PSXGL_STREAM_DRAW);
+    glDisable(GL_BLEND);
+    glEnable(GL_STENCIL_TEST);
+    glStencilMask(0x00);
+    glStencilFunc(GL_EQUAL, 0, CRACK_BIT);
+    glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+    glDrawArrays(GL_TRIANGLES, 0, n);
+    glStencilMask(0xFF);
+    s_stencil_valid = 0;   /* the pixels' mask bit went to alpha only */
+}
+
 /* tb_mask / check are the batch's set-mask and the mask-check state it was
  * drawn under; track_stencil lets the canonical pass record deferred stencil
  * (a replay into the high-resolution window must not touch that flag). */
@@ -4255,6 +4338,11 @@ static void flush_tex_batch_impl(void) {
     depth_apply_ex(dmode, 1);
     tex_batch_draw_passes(nverts, semi);
     depth_restore_ex(dmode, 1, nverts);
+    const int crack = crack_on() && !s_fg_drawing;
+    if (crack) {
+        p_glUniform1i(s_uSemipass, 0);
+        crack_mark(s_tb_crack, nverts);
+    }
 
     /* Native-wide mirror — skipped for a batch fully inside the 4:3 frame (its
      * centre content comes from the present-time canonical blit; nothing to add
@@ -4288,6 +4376,19 @@ static void flush_tex_batch_impl(void) {
         wide_target_end(s_tex_uXoff, s_tex_uXhalf);
         gl_perf_mirror_end();
     }
+    const int nc = crack ? crack_build(s_tb_crack, s_tb, nverts, TEXV) : 0;
+    if (nc) {
+        hr_begin(1);
+        p_glUseProgram(s_tex_prog);
+        bind_textured_resources(s_tb_bank_tex ? s_tb_bank_tex : s_raw_tex,
+            s_tb_bank_tex && !s_tb_bank_live_clut ? s_tb_bank_tex : s_raw_tex, s_tb_hd_tex);
+        p_glUniform1i(s_uMaskset, s_tb_mask);
+        p_glUniform1i(s_uSemimode, 0);
+        p_glUniform1i(s_uSemipass, 0);
+        p_glBindVertexArray(s_tex_vao);
+        p_glBindBuffer(PSXGL_ARRAY_BUFFER, s_tex_vbo);
+        crack_draw(nc, TEXV);
+    }
     hr_end();
     if (--s_cw_flush_depth == 0) s_cw_flush_ms += cw_ms() - cw_t0;
 }
@@ -4319,6 +4420,7 @@ static float s_fbl[FLATBATCH_MAXL * 2 * 6];
 static int   s_fbl_at[FLATBATCH_MAXL];
 static int   s_fbl_n = 0;
 static int   s_fb_gate = 0;
+static uint8_t s_fb_crack[FLATBATCH_MAXV / 3];   /* CRACK_* per triangle */
 
 static int mirror_flat_batch_center_only(int nverts) {
     if (!wide_center_is_canonical() || nverts <= 0) return 0;
@@ -4396,6 +4498,12 @@ static void flush_flat_batch_impl(void) {
     BCLS_DRAW(semi, dmode, mask, s_mask_check, b3d, if (nl) flat_batch_draw_hr_lines(nverts, nl);
                        else glDrawArrays(fmode, 0, nverts));
     depth_restore_ex(dmode, 0, nverts);
+    const int crack = crack_on() && !s_fg_drawing && semi < 0 && dmode != 2 &&
+                      fmode == GL_TRIANGLES && !nl;
+    if (crack) {
+        crack_mark(s_fb_crack, nverts);
+        mask_stencil(mask);
+    }
     int mirror = g_wide_cur && !s_wide_suppress && s_ws_ablate != 1 &&
                  !(!g_ws_bd_stretch_on && mirror_flat_batch_center_only(nverts));
     if (mirror) {
@@ -4420,6 +4528,14 @@ static void flush_flat_batch_impl(void) {
         wide_clear_bd_scale(s_geo_uXscale, s_geo_uXcenter);
         wide_target_end(s_geo_uXoff, s_geo_uXhalf);
         gl_perf_mirror_end();
+    }
+    const int nc = crack ? crack_build(s_fb_crack, s_fb, nverts, 6) : 0;
+    if (nc) {
+        hr_begin(1);
+        p_glUseProgram(s_geo_prog);
+        p_glBindVertexArray(s_geo_vao);
+        p_glBindBuffer(PSXGL_ARRAY_BUFFER, s_geo_vbo);
+        crack_draw(nc, 6);
     }
     hr_end();
 }
@@ -4488,7 +4604,15 @@ static void pgxp_tri_log_tri(char kind, int dmode, int semi, const float *v, int
     fprintf(f, "%c %d %d %d", kind, dmode, semi, s_pz_valid);
     for (int i = 0; i < 3; i++)
         fprintf(f, " %.3f %.3f %.1f", v[i * stride], v[i * stride + 1], s_pz_valid ? s_pz[i] : 0.0f);
-    fprintf(f, " area %d %d %d %d\n", s_area_x1, s_area_y1, s_area_x2, s_area_y2);
+    fprintf(f, " area %d %d %d %d", s_area_x1, s_area_y1, s_area_x2, s_area_y2);
+    if (kind == 'T') {   /* u v q per vertex, page x y, clut x y, depth, uv limits */
+        fprintf(f, " uv");
+        for (int i = 0; i < 3; i++)
+            fprintf(f, " %.3f %.3f %.9g", v[i * stride + 2], v[i * stride + 3], v[i * stride + 19]);
+        for (int k = 8; k <= 12; k++) fprintf(f, " %d", (int)v[k]);
+        for (int k = 14; k <= 17; k++) fprintf(f, " %d", (int)v[k]);
+    }
+    fputc('\n', f);
 }
 /* Depth mode of the next triangle: opaque 3D polygons only (DuckStation's
  * default; semi-transparent polygons neither test nor write). */
@@ -4753,6 +4877,7 @@ static void gpu_geometry(GLenum mode, const int *xs, const int *ys,
             s_fbl_n++;
         }
         memcpy(&s_fb[s_fb_n * 6], quad, sizeof quad);
+        s_fb_crack[s_fb_n / 3] = s_fb_crack[s_fb_n / 3 + 1] = CRACK_DRAWN;
         s_fb_n += 6;
         return;
     }
@@ -4848,6 +4973,12 @@ static void gpu_geometry(GLenum mode, const int *xs, const int *ys,
 
     float mask_a = (s_mask_set ? 1.0f : 0.0f) + geo_dither_code();
     float *v0 = &s_fb[s_fb_n * 6];
+    if (s_crack_fill && semi < 0) {
+        int lo = xs[0], hi = xs[0], kind = precise ? CRACK_3D : CRACK_DRAWN;
+        for (int i = 1; i < n; i++) { if (xs[i] < lo) lo = xs[i]; if (xs[i] > hi) hi = xs[i]; }
+        if (!precise && (hi - lo) * 2 >= s_area_x2 - s_area_x1 + 1) kind = CRACK_BACKGROUND;
+        for (int i = 0; i < n / 3; i++) s_fb_crack[s_fb_n / 3 + i] = (uint8_t)kind;
+    }
     for (int i = 0; i < n; i++) {
         float *v = &s_fb[s_fb_n * 6];
         v[0] = precise ? s_pc_x[i] : (float)xs[i];
@@ -5018,6 +5149,7 @@ static void gpu_textured_triangle(const int *xs, const int *ys,
         /* The prim's window, exact as a float (20 bits). */
         float twin = (float)(twx | (twy << 5) | (tox << 10) | (toy << 15));
         float *vp = &s_tb[s_tb_n * TEXV];
+        s_tb_crack[s_tb_n / 3] = s_pc_valid && semi < 0 ? CRACK_3D : CRACK_DRAWN;
         for (int i = 0; i < 3; i++, vp += TEXV) {
             vp[0] = s_pc_valid ? s_pc_x[i] : (float)xs[i];
             vp[1] = s_pc_valid ? s_pc_y[i] : (float)ys[i];

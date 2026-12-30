@@ -2,6 +2,8 @@
 #include "input_movie.h"
 #include "savestate.h"
 #include "gpu.h"
+#include "gpu_render.h"
+#include "gpu_gl_renderer.h"
 #include "host_osd.h"
 #include "psx_cycles.h"
 #include "psx_rewind.h"
@@ -128,11 +130,41 @@ static long s_dump_frame = -1;   /* PSX_REPLAY_DUMP=<frame>:<file> */
 static char s_dump_path[1024];
 static uint32_t s_watch[8];      /* PSX_REPLAY_WATCH=<hex addr>[,..]: RAM words in the log */
 static int s_nwatch = 0;
+static FILE *s_video = NULL;     /* PSX_REPLAY_VIDEO=<file>: the displayed picture of each frame */
+
+/* The VRAM as drawn. OpenGL draws on the GPU and refreshes the CPU copy
+ * gpu_get_vram returns only when the guest reads it, so without the readback
+ * it can be many frames old. */
+static const uint16_t *drawn_vram(void) {
+    if (gr_backend() == GR_BACKEND_OPENGL) gl_renderer_sync_cpu();
+    return gpu_get_vram();
+}
+
+/* One record per replayed frame: u32 frame, x, y, w, h (the display area),
+ * then w * h 1555 words. Read from the native-resolution VRAM, so at internal
+ * resolution 1x it is exactly what the renderer drew (~150 KB a frame). */
+static void video_frame(void) {
+    const uint16_t *vram = drawn_vram();
+    GpuDisplayInfo di;
+    gpu_get_display_info(&di);
+    if (!vram || di.width == 0 || di.height == 0 ||
+        di.display_x + di.width > 1024u || di.display_y + di.height > 512u) return;
+    const uint32_t head[5] = { s_frame, di.display_x, di.display_y, di.width, di.height };
+    fwrite(head, 4, 5, s_video);
+    for (uint32_t y = 0; y < di.height; y++)
+        fwrite(vram + (di.display_y + y) * 1024u + di.display_x, 2, di.width, s_video);
+}
 
 static void log_frame_state(void) {
+    if (s_video) video_frame();
     if (s_dump_frame >= 0 && (long)s_frame == s_dump_frame && g_psx_ram) {
         FILE *d = fopen(s_dump_path, "wb");
         if (d) { fwrite(g_psx_ram, 1, 2u * 1024u * 1024u, d); fclose(d); }
+        /* and the VRAM beside it: <file>.vram, 1024x512 1555 words */
+        char vp[1040];
+        const uint16_t *vram = drawn_vram();
+        snprintf(vp, sizeof vp, "%s.vram", s_dump_path);
+        if (vram && (d = fopen(vp, "wb"))) { fwrite(vram, 2, 1024u * 512u, d); fclose(d); }
     }
     if (!s_log) return;
     const uint8_t *ram = g_psx_ram;
@@ -561,6 +593,7 @@ void input_movie_init(void) {
                 snprintf(s_dump_path, sizeof s_dump_path, "%s", colon + 1);
             }
         }
+        if ((e = getenv("PSX_REPLAY_VIDEO")) && e[0]) s_video = fopen(e, "wb");
         if ((e = getenv("PSX_REPLAY_LOG")) && e[0]) {
             s_log = fopen(e, "w");
             if (s_log) fprintf(s_log, "# frame fnv64(RAM 2MB) fnv64(VRAM)\n");

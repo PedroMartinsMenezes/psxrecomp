@@ -118,6 +118,9 @@ int  input_movie_replay_info(char *path, int cap, uint32_t *frame, uint32_t *end
  *                          can. Guest time is cycle-counted, so emulation
  *                          results are unchanged; only wall time shrinks.
  *   PSX_AUTOLOAD_SLOT=N    stage a load of savestate slot N at boot
+ *   PSX_REPLAY_VIDEO=<file>  the displayed picture of every replayed frame, as
+ *                          drawn (OpenGL: read back from the GPU): u32 frame, x, y,
+ *                          w, h, then w * h 1555 words
  *   PSX_REPLAY_LOG=<file>  per replayed (or recorded) frame:
  *                          "frame fnv64(RAM) fnv64(VRAM)"
  *   PSX_INPUT_RECORD_AT=<start>[:<stop>]  press the record hotkey at these

@@ -468,6 +468,12 @@ int  gl_renderer_get_pgxp_depth(void);
 void gl_renderer_set_pgxp_color_perspective(int on);
 int  gl_renderer_get_pgxp_color_perspective(void);
 void gl_renderer_set_pgxp_seam(int mode);
+/* Crack fill (off by default): the opaque precise (PGXP) triangles also cover
+ * pixels within a native pixel of their edges where nothing else has been
+ * drawn since the frame's background, so T-junction cracks do not show it. Any
+ * scale, no depth buffer needed. PSX_PGXP_CRACK_FILL=0/1 overrides the title. */
+void gl_renderer_set_crack_fill(int on);
+int  gl_renderer_get_crack_fill(void);
 int  gl_renderer_get_pgxp_seam(void);
 void gl_renderer_set_pgxp_depth_threshold(float sz);
 /* Cumulative depth clears by cause: config, drawing-area change, fill,
