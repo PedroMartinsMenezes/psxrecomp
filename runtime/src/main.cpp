@@ -1138,9 +1138,8 @@ extern "C" void psx_frontend_on_savestate_loaded(void) {
     psx_local_mouse_reset();
     mod_runtime_on_savestate_loaded();
     dynres_note_savestate_loaded();
-#ifndef PSX_NO_DEBUG_TOOLS
+    /* Also in release builds: input routes with after_load start here. */
     debug_server_note_savestate_loaded();
-#endif
     s_disabled_frame_presented = false;
     s_force_present_after_load = true;
     /* Re-anchor wall pacing + FPS baseline: admit may have blocked for seconds

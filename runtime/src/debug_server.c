@@ -347,7 +347,7 @@ static int s_pad_connected_override[2] = { -1, -1 };
  * queue in debug_server_get_input_override() avoids host/TCP timing gaps
  * between short presses and remains deterministic while turbo loads are active.
  */
-#define INPUT_ROUTE_MAX_STEPS 4096
+#define INPUT_ROUTE_MAX_STEPS 16384
 typedef struct {
     uint32_t frames;
     uint16_t buttons;
