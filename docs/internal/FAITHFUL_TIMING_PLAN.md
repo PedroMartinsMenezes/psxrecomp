@@ -213,6 +213,17 @@ on a fixed region -> next.
 
 ## 5. Status / Log (update every session)
 
+- **2027-01-01, REFERENCE link and a full RAM/VRAM comparison.** A game target with
+  `PSX_EXECUTION_PROFILE=REFERENCE` did not link: `native_bios_card.c` calls
+  `psx_native_bios_event()`, which exists only with the native kernel. The three
+  native BIOS sources now belong only to targets that select it. Biohazard DC
+  (SLPS-00998) on the recompiled SCPH-5500 kernel was compared with BizHawk
+  (Nymashock) states at equal game ticks. Two open items show there: the first sector
+  after a far `Setloc` ignores seek distance (`initial_read_delay_cycles`), so loads are
+  shorter; and the software rasterizer modulates at 5 bits without dithering
+  (ACCURACY_BURNDOWN, axis 5 GPU). The SCPH-5500 shell does not run: execution
+  ends at PC 0 after 360 frames, so that run skips it.
+
 - **2026-11-05 â€” raw images and boundary follow-up.** The follow-up to
   v0.3.6-alpha accounts for all 14 raw BINs and 167 overlay symbol
   groups have explicit dispositions. Across 174 loaded images, seven false

@@ -523,9 +523,11 @@ set(PSXRECOMP_RUNTIME_SOURCES
     ${PSXRECOMP_ROOT}/runtime/src/iso_reader.cpp
     ${PSXRECOMP_ROOT}/runtime/src/iso_reader_c.cpp
     ${PSXRECOMP_ROOT}/runtime/src/disc_boot_image.cpp
-    ${PSXRECOMP_ROOT}/runtime/src/native_bios_boot.cpp
-    ${PSXRECOMP_ROOT}/runtime/src/native_bios_services.c
-    ${PSXRECOMP_ROOT}/runtime/src/native_bios_card.c
+    # Only for targets that select the native kernel: these call
+    # psx_native_bios_event(), which bios_hle.c defines only for them.
+    "$<$<BOOL:$<TARGET_PROPERTY:PSX_USE_NATIVE_KERNEL>>:${PSXRECOMP_ROOT}/runtime/src/native_bios_boot.cpp>"
+    "$<$<BOOL:$<TARGET_PROPERTY:PSX_USE_NATIVE_KERNEL>>:${PSXRECOMP_ROOT}/runtime/src/native_bios_services.c>"
+    "$<$<BOOL:$<TARGET_PROPERTY:PSX_USE_NATIVE_KERNEL>>:${PSXRECOMP_ROOT}/runtime/src/native_bios_card.c>"
     ${PSXRECOMP_ROOT}/runtime/src/psx_cycles.c
     ${PSXRECOMP_ROOT}/runtime/src/psx_icache.c
     ${PSXRECOMP_ROOT}/runtime/src/starvation_ring.c
