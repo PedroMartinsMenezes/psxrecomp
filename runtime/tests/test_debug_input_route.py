@@ -11,7 +11,7 @@ import tempfile
 
 
 def function(source, name):
-    found = re.search(r"^(?:static )?(?:int|void) " + name + r"\([^\n]*\)\n\{.*?^\}",
+    found = re.search(r"^(?:static )?(?:int|void|uint32_t) " + name + r"\([^\n]*\)\n\{.*?^\}",
                       source, re.M | re.S)
     if not found:
         raise ValueError("Missing source function: " + name)
@@ -26,7 +26,7 @@ def main():
     source = (runtime / 'src/debug_server.c').read_text(encoding='utf-8')
     frontend = (runtime / 'src/main.cpp').read_text(encoding='utf-8')
     vblank = frontend[frontend.index('static NetplayVblankEpilogue sdl_vblank_present_body(void) {'):]
-    poll_start = vblank.index('#ifndef PSX_NO_DEBUG_TOOLS\n    debug_server_set_fmv_quiet')
+    poll_start = vblank.index('    debug_server_set_fmv_quiet(')
     poll_end = vblank.index('    /* Always-on wall-time stamp', poll_start)
     input_poll = vblank[poll_start:poll_end]
     declarations = source.split('#define INPUT_ROUTE_MAX_STEPS', 1)[1].split(
@@ -38,6 +38,7 @@ def main():
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
+#include <stdbool.h>
 #define PSX_BSS
 static uint64_t s_frame_count;
 typedef struct { unsigned unused; } PsxFrameFingerprint;
@@ -52,18 +53,34 @@ static unsigned char s_axis_st[4],s_host_axes[4],s_host_lt,s_host_rt;
 static int s_pad_connected_override[2]={-1,-1};
 static int s_host_layer;
 static uint16_t s_host_buttons;
-static char response[512];
+static char response[1024];
 static unsigned poll_calls, record_calls, watch_calls;
 static void debug_server_poll(void){++poll_calls;}
-#ifndef PSX_NO_DEBUG_TOOLS
 static int mdec_recently_active(int frames){(void)frames;return 0;}
 static void debug_server_set_fmv_quiet(int quiet){(void)quiet;}
+static void debug_server_record_display_frame(void){}
+static void debug_server_history_frame(void){}
+#define PSX_HEADROOM_RECORD_FRAME() ((void)0)
+static int psx_capture_requested(void){return 0;}
+static void psx_capture_input(int *p1,int *p2){(void)p1;(void)p2;}
+#ifndef PSX_NO_DEBUG_TOOLS
 static void debug_server_wait_if_paused(void){}
 static void debug_server_record_frame(void){++record_calls;++s_frame_count;}
 static void debug_server_check_watchpoints(void){++watch_calls;}
 static unsigned checkpoint_calls;static uint64_t checkpoint_frame;
 static void tas_checkpoint_on_frame(uint64_t frame){++checkpoint_calls;checkpoint_frame=frame;}
 #endif
+static uint32_t ram[0x200000 / 4];
+static uint32_t psx_read_word(uint32_t addr){return ram[(addr & 0x1FFFFFu) / 4];}
+static void psx_write_word(uint32_t addr,uint32_t value){ram[(addr & 0x1FFFFFu) / 4]=value;}
+static char line[4096];
+static void send_line(const char *text){snprintf(line,sizeof line,"%s",text);}
+static int json_get_str(const char *json,const char *key,char *out,int cap){
+    char name[80];snprintf(name,sizeof name,"\"%s\":\"",key);
+    const char *p=strstr(json,name);if(!p)return 0;
+    p+=strlen(name);int n=0;while(*p&&*p!='"'&&n<cap-1)out[n++]=*p++;
+    out[n]=0;return 1;
+}
 static void send_ok(int id){(void)id;strcpy(response,"ok");}
 static void send_err(int id,const char *text){(void)id;snprintf(response,sizeof response,"ERROR:%s",text);}
 static void send_fmt(const char *format,...){va_list v;va_start(v,format);vsnprintf(response,sizeof response,format,v);va_end(v);}
@@ -74,10 +91,11 @@ static int json_get_int(const char *json,const char *key,int fallback){
 }
 '''
     body = '\n'.join(function(source, name) for name in (
-        'handle_clear_input', 'handle_input_route_clear', 'handle_input_route_append',
+        'handle_clear_input', 'input_route_ram_word', 'input_route_ram_words', 'input_route_key',
+        'handle_input_route_log', 'handle_input_route_clear', 'handle_input_route_append',
         'handle_input_route_start', 'handle_input_route_stop', 'handle_input_route_status',
         'input_route_loaded', 'debug_server_note_savestate_loaded',
-        'input_route_next', 'debug_server_get_input_override',
+        'input_route_consume', 'input_route_tick', 'input_route_next', 'debug_server_get_input_override',
         'debug_server_get_input_override_port2'))
     checks = r'''
 static void queue(void){
@@ -150,6 +168,36 @@ int main(void){
     handle_input_route_start(1,"{\"after_load\":1,\"at_frame\":10}");assert(strstr(response,"ERROR")&&!s_input_route_active);
     handle_input_route_start(1,"{\"after_load\":1}");s_fp_reset_on_load=1;s_fp_head=4;s_fp_total=5;
     debug_server_note_savestate_loaded();assert(!s_input_route_wait_load&&!s_fp_reset_on_load&&!s_fp_head&&!s_fp_total);
+    /* Tick unit: a step lasts guest-counter changes, however many vblanks pass. */
+    enum { TICK=0x1000/4, SCENE=0x1004/4, FILE_ID=0x1008/4, SEED=0x100C/4 };
+    handle_input_route_clear(1,"{}");
+    handle_input_route_append(1,"{\"frames\":2,\"buttons\":1}");
+    handle_input_route_append(1,"{\"frames\":9,\"buttons\":2}");
+    handle_input_route_append(1,"{\"frames\":1,\"buttons\":3,\"key\":\"0x41\",\"sync\":\"0x1234\"}");
+    handle_input_route_append(1,"{\"frames\":5,\"buttons\":4}");
+    handle_input_route_append(1,"{\"frames\":5,\"buttons\":5,\"key\":\"0x60\"}");
+    ram[TICK]=7;ram[SCENE]=1;ram[FILE_ID]=2;ram[SEED]=99;   /* key 1*31+2 = 0x21 */
+    handle_input_route_start(1,"{\"tick_addr\":\"0x80001000\",\"key_addr\":\"0x80001004,0x80001008\",\"sync_addr\":\"0x8000100C\",\"watch\":\"0x80001008,0x8000100C\"}");
+    assert(s_input_route_active);
+    for(unsigned n=0;n<5;++n)assert(debug_server_get_input_override()==1);
+    ram[TICK]=8;assert(debug_server_get_input_override()==1&&debug_server_get_input_override()==1);
+    ram[TICK]=1;assert(debug_server_get_input_override()==2);   /* a counter reset is one tick */
+    ram[SCENE]=3;ram[TICK]=2;assert(debug_server_get_input_override()==2);   /* unknown key: passing state */
+    ram[SCENE]=2;ram[FILE_ID]=3;assert(debug_server_get_input_override()==2&&ram[SEED]==99);   /* only on a tick */
+    ram[TICK]=3;assert(debug_server_get_input_override()==3&&ram[SEED]==0x1234);   /* early key skips the rest of the wait */
+    assert(debug_server_get_input_override()==3);
+    for(unsigned n=0;n<5;++n){++ram[TICK];assert(debug_server_get_input_override()==4);}
+    for(unsigned n=0;n<4;++n){++ram[TICK];assert(debug_server_get_input_override()==0xFFFF);}   /* late key: neutral pad */
+    ram[SCENE]=3;++ram[TICK];assert(debug_server_get_input_override()==5&&ram[SEED]==0x1234);
+    assert(s_input_route_ticks==14);
+    handle_input_route_log(1,"{\"from\":3,\"count\":2}");
+    assert(strstr(line,"\"total\":14,\"rows\":[[")&&strstr(line,",3,3,4660],[")&&strstr(line,",4,3,4660]]}"));
+    handle_input_route_log(1,"{\"count\":0}");assert(strstr(response,"ERROR"));
+    handle_input_route_stop(1,"{}");
+    handle_input_route_start(1,"{\"tick_addr\":\"0x80001002\"}");assert(strstr(response,"ERROR")&&!s_input_route_active);
+    handle_input_route_start(1,"{\"key_addr\":\"0x80001004\"}");assert(strstr(response,"ERROR")&&!s_input_route_active);
+    handle_input_route_start(1,"{\"tick_addr\":\"0x80001000\",\"sync_addr\":\"0x8000100C\"}");assert(strstr(response,"ERROR")&&!s_input_route_active);
+    handle_input_route_start(1,"{\"tick_addr\":\"0x80001000\",\"watch\":\"0x80200000\"}");assert(strstr(response,"ERROR")&&!s_input_route_active);
     /* Compile the actual VBlank frontend branch in both release/debug modes.
      * A successful command must reach both pads for exactly its frame count. */
     handle_input_route_clear(1,"{}");s_frame_count=100;
@@ -165,7 +213,7 @@ int main(void){
 #else
     assert(record_calls==3&&watch_calls==3&&checkpoint_calls==3&&checkpoint_frame==103);
 #endif
-    puts("debug input route: P2 timing, isolation, deferred start, clearing and legacy P1 pass");
+    puts("debug input route: P2 timing, isolation, deferred start, clearing, legacy P1, ticks and keys pass");
     return 0;
 }
 '''

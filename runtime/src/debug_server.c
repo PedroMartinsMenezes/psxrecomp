@@ -347,10 +347,14 @@ static int s_pad_connected_override[2] = { -1, -1 };
  * queue in debug_server_get_input_override() avoids host/TCP timing gaps
  * between short presses and remains deterministic while turbo loads are active.
  */
-#define INPUT_ROUTE_MAX_STEPS 4096
+#define INPUT_ROUTE_MAX_STEPS 16384
 typedef struct {
     uint32_t frames;
     uint16_t buttons;
+    uint8_t  on_key;   /* starts when the key word becomes `key`, not before */
+    uint32_t key;
+    uint8_t  has_sync;
+    uint32_t sync;     /* value `sync_addr` takes when the key is reached */
 } InputRouteStep;
 static PSX_BSS InputRouteStep s_input_route[INPUT_ROUTE_MAX_STEPS];
 static uint32_t s_input_route_count = 0;
@@ -359,7 +363,32 @@ static uint32_t s_input_route_remaining = 0;
 static int      s_input_route_active = 0;
 static unsigned s_input_route_port = 1;
 static int      s_input_route_wait_load = 0;
+/* Tick unit: a step lasts N changes of a guest counter instead of N vblanks,
+ * so a route follows the game's own loop whatever its loading times are. */
+static uint32_t s_input_route_tick_addr = 0;   /* 0 = vblank unit */
+static uint32_t s_input_route_tick_last = 0;
+static uint64_t s_input_route_ticks = 0;       /* ticks consumed since start */
+/* Key: a fold of up to 4 guest words (scene id, last file loaded). When it
+ * changes, the route jumps to the next step marked with the new value, so waits
+ * whose length depends on the drive cannot shift the steps that follow. */
+#define INPUT_ROUTE_KEY_MAX 4
+#define INPUT_ROUTE_KEY_AHEAD 6
+static uint32_t s_input_route_key_addrs[INPUT_ROUTE_KEY_MAX];
+static uint32_t s_input_route_key_count = 0;
+static uint32_t s_input_route_key_last = 0;
+static uint32_t s_input_route_key_fired = 0;  /* 1 + index of the last step so entered */
+/* Guest word restored at each key, e.g. a random seed that advances during waits. */
+static uint32_t s_input_route_sync_addr = 0;
+/* One row per tick: frame, buttons served, then the watched words. */
+#define INPUT_ROUTE_WATCH_MAX 8
+#define INPUT_ROUTE_LOG_CAP   16384u
+typedef struct { uint32_t frame, buttons, words[INPUT_ROUTE_WATCH_MAX]; } InputRouteLogRow;
+static PSX_BSS InputRouteLogRow s_input_route_log[INPUT_ROUTE_LOG_CAP];
+static uint64_t s_input_route_log_total = 0;
+static uint32_t s_input_route_watch[INPUT_ROUTE_WATCH_MAX];
+static uint32_t s_input_route_watch_count = 0;
 static void input_route_loaded(void);
+static uint32_t input_route_key(void);
 /* at_frame uses host debug history, which is not restored with a snapshot.
  * after_load instead waits for a successful native load (0 = start now). */
 static uint64_t s_input_route_start_frame = 0;
@@ -8685,8 +8714,62 @@ static void handle_input_route_append(int id, const char *json)
     InputRouteStep *step = &s_input_route[s_input_route_count++];
     step->frames = (uint32_t)frames;
     step->buttons = (uint16_t)buttons;
+    char key_text[32];
+    step->on_key = (uint8_t)json_get_str(json, "key", key_text, sizeof(key_text));
+    step->key = step->on_key ? (uint32_t)strtoul(key_text, NULL, 0) : 0u;
+    step->has_sync = (uint8_t)(step->on_key && json_get_str(json, "sync", key_text, sizeof(key_text)));
+    step->sync = step->has_sync ? (uint32_t)strtoul(key_text, NULL, 0) : 0u;
     send_fmt("{\"id\":%d,\"ok\":true,\"steps\":%u}\n",
              id, (unsigned)s_input_route_count);
+}
+
+static int input_route_ram_word(const char *text, uint32_t *addr)
+{
+    char *end = NULL;
+    *addr = (uint32_t)strtoul(text, &end, 0);
+    const uint32_t phys = *addr & 0x1FFFFFFFu;
+    return end != text && !*end && *addr && !(phys & 3u) && phys < 0x200000u;
+}
+
+static int input_route_ram_words(char *text, uint32_t *addrs, uint32_t max, uint32_t *count)
+{
+    *count = 0;
+    for (char *item = strtok(text, ","); item; item = strtok(NULL, ","))
+        if (*count == max || !input_route_ram_word(item, &addrs[(*count)++])) return 0;
+    return *count > 0;
+}
+
+static uint32_t input_route_key(void)
+{
+    uint32_t key = 0;
+    for (uint32_t i = 0; i < s_input_route_key_count; i++)
+        key = key * 31u + psx_read_word(s_input_route_key_addrs[i]);
+    return key;
+}
+
+static void handle_input_route_log(int id, const char *json)
+{
+    const uint64_t oldest = s_input_route_log_total > INPUT_ROUTE_LOG_CAP
+                          ? s_input_route_log_total - INPUT_ROUTE_LOG_CAP : 0;
+    int from = json_get_int(json, "from", 0), count = json_get_int(json, "count", 512);
+    if (from < 0 || count < 1 || count > 1024) { send_err(id, "from >= 0, count 1..1024"); return; }
+    if ((uint64_t)from < oldest) { send_err(id, "rows overwritten"); return; }
+    const size_t cap = 128 + (size_t)count * (24 + INPUT_ROUTE_WATCH_MAX * 12);
+    char *buf = (char *)malloc(cap);
+    if (!buf) { send_err(id, "alloc failed"); return; }
+    size_t pos = (size_t)snprintf(buf, cap, "{\"id\":%d,\"ok\":true,\"total\":%llu,\"rows\":[",
+                                  id, (unsigned long long)s_input_route_log_total);
+    for (uint64_t i = (uint64_t)from; i < s_input_route_log_total && i < (uint64_t)from + (uint64_t)count; i++) {
+        const InputRouteLogRow *row = &s_input_route_log[i % INPUT_ROUTE_LOG_CAP];
+        pos += (size_t)snprintf(buf + pos, cap - pos, "%s[%u,%u", i == (uint64_t)from ? "" : ",",
+                                (unsigned)row->frame, (unsigned)row->buttons);
+        for (uint32_t w = 0; w < s_input_route_watch_count; w++)
+            pos += (size_t)snprintf(buf + pos, cap - pos, ",%u", (unsigned)row->words[w]);
+        pos += (size_t)snprintf(buf + pos, cap - pos, "]");
+    }
+    snprintf(buf + pos, cap - pos, "]}");
+    send_line(buf);
+    free(buf);
 }
 
 static void handle_input_route_start(int id, const char *json)
@@ -8703,6 +8786,41 @@ static void handle_input_route_start(int id, const char *json)
     if (after_load < 0 || after_load > 1 || (after_load && at > 0)) {
         send_err(id, "after_load must be 0 or 1 and cannot combine with at_frame"); return;
     }
+    uint32_t tick_addr = 0;
+    char tick_text[32];
+    if (json_get_str(json, "tick_addr", tick_text, sizeof(tick_text))) {
+        if (!input_route_ram_word(tick_text, &tick_addr)) {
+            send_err(id, "tick_addr must be a word-aligned main-RAM address"); return;
+        }
+    }
+    char key_text[INPUT_ROUTE_KEY_MAX * 12];
+    uint32_t keys[INPUT_ROUTE_KEY_MAX], key_count = 0;
+    if (json_get_str(json, "key_addr", key_text, sizeof(key_text)) &&
+        (!tick_addr || !input_route_ram_words(key_text, keys, INPUT_ROUTE_KEY_MAX, &key_count))) {
+        send_err(id, "key_addr takes up to 4 word-aligned main-RAM addresses, with tick_addr"); return;
+    }
+    uint32_t sync_addr = 0;
+    if (json_get_str(json, "sync_addr", tick_text, sizeof(tick_text)) &&
+        (!key_count || !input_route_ram_word(tick_text, &sync_addr))) {
+        send_err(id, "sync_addr must be a word-aligned main-RAM address, with key_addr"); return;
+    }
+    char watch_text[INPUT_ROUTE_WATCH_MAX * 12];
+    uint32_t watch[INPUT_ROUTE_WATCH_MAX], watch_count = 0;
+    if (json_get_str(json, "watch", watch_text, sizeof(watch_text)) &&
+        (!tick_addr || !input_route_ram_words(watch_text, watch, INPUT_ROUTE_WATCH_MAX, &watch_count))) {
+        send_err(id, "watch takes up to 8 word-aligned main-RAM addresses, with tick_addr"); return;
+    }
+    memcpy(s_input_route_watch, watch, sizeof(watch[0]) * watch_count);
+    s_input_route_watch_count = watch_count;
+    s_input_route_log_total = 0;
+    s_input_route_tick_addr = tick_addr;
+    s_input_route_tick_last = tick_addr ? psx_read_word(tick_addr) : 0u;
+    memcpy(s_input_route_key_addrs, keys, sizeof(keys[0]) * key_count);
+    s_input_route_key_count = key_count;
+    s_input_route_sync_addr = sync_addr;
+    s_input_route_key_fired = 0;
+    s_input_route_key_last = input_route_key();
+    s_input_route_ticks = 0;
     s_input_route_port = (unsigned)port;
     if (port == 2) {
         s_input_override_p2 = -1;
@@ -8739,11 +8857,13 @@ static void handle_input_route_status(int id, const char *json)
 {
     (void)json;
     send_fmt("{\"id\":%d,\"ok\":true,\"active\":%s,\"steps\":%u,"
-             "\"port\":%u,\"waiting_for_load\":%s,\"index\":%u,\"remaining\":%u}\n",
+             "\"port\":%u,\"waiting_for_load\":%s,\"index\":%u,\"remaining\":%u,"
+             "\"tick_addr\":\"0x%08X\",\"ticks\":%llu}\n",
              id, s_input_route_active ? "true" : "false",
              (unsigned)s_input_route_count, s_input_route_port,
              s_input_route_wait_load ? "true" : "false", (unsigned)s_input_route_index,
-             (unsigned)s_input_route_remaining);
+             (unsigned)s_input_route_remaining, (unsigned)s_input_route_tick_addr,
+             (unsigned long long)s_input_route_ticks);
 }
 
 /* Live A/B for the native-wide HUD corner gate:
@@ -17067,6 +17187,7 @@ static const CmdEntry s_commands[] = {
     { "input_route_start", handle_input_route_start },
     { "input_route_stop",  handle_input_route_stop },
     { "input_route_status",handle_input_route_status },
+    { "input_route_log",   handle_input_route_log },
     { "savestate",         handle_savestate },
     { "savestate_status",  handle_savestate_status },
     { "snapshot_status",   handle_snapshot_status },
@@ -18108,23 +18229,79 @@ static void input_route_loaded(void)
     s_input_route_index = 0;
     s_input_route_remaining = s_input_route[0].frames;
     s_input_route_start_frame = 0;
+    s_input_route_ticks = 0;
+    if (s_input_route_tick_addr)
+        s_input_route_tick_last = psx_read_word(s_input_route_tick_addr);
+    s_input_route_key_last = input_route_key();
 }
-/* One selected guest port consumes the route once per VBlank. Reading the
- * other port must not advance it or shorten any segment. */
+/* One selected guest port consumes the route once per VBlank, or once per
+ * change of the tick counter. Reading the other port must not advance it or
+ * shorten any segment. */
+static void input_route_consume(void)
+{
+    if (s_input_route_remaining == 0 || --s_input_route_remaining > 0) return;
+    if (++s_input_route_index < s_input_route_count)
+        s_input_route_remaining = s_input_route[s_input_route_index].frames;
+    else
+        s_input_route_active = 0;
+}
+
+/* Tick unit. The buttons served after the N-th tick are the ones of step
+ * position N. A step with a key waits (neutral pad) for the key change. */
+static int input_route_tick(void)
+{
+    const uint32_t now = psx_read_word(s_input_route_tick_addr);
+    const int ticked = now != s_input_route_tick_last;
+    s_input_route_tick_last = now;
+    int jumped = 0;
+    if (ticked && s_input_route_key_count) {
+        const uint32_t key = input_route_key();
+        if (key != s_input_route_key_last) {
+            s_input_route_key_last = key;
+            uint32_t next = s_input_route_index;
+            if (s_input_route_key_fired == next + 1u) next++;
+            /* A value the route does not expect soon is a passing state: ignore it. */
+            int ahead = INPUT_ROUTE_KEY_AHEAD;
+            for (; next < s_input_route_count && ahead; next++) {
+                if (!s_input_route[next].on_key) continue;
+                if (s_input_route[next].key == key) break;
+                ahead--;
+            }
+            if (next < s_input_route_count && ahead) {
+                s_input_route_index = next;
+                s_input_route_remaining = s_input_route[next].frames;
+                s_input_route_key_fired = next + 1u;
+                jumped = 1;
+                if (s_input_route_sync_addr && s_input_route[next].has_sync)
+                    psx_write_word(s_input_route_sync_addr, s_input_route[next].sync);
+            }
+        }
+    }
+    const int waiting = s_input_route_key_count && s_input_route[s_input_route_index].on_key &&
+                        s_input_route_key_fired != s_input_route_index + 1u;
+    if (ticked && !jumped && !waiting) input_route_consume();
+    int current = 0xFFFF;
+    if (s_input_route_active && (!s_input_route[s_input_route_index].on_key || !s_input_route_key_count ||
+                                 s_input_route_key_fired == s_input_route_index + 1u))
+        current = (int)s_input_route[s_input_route_index].buttons;
+    if (ticked) {
+        InputRouteLogRow *row = &s_input_route_log[s_input_route_log_total++ % INPUT_ROUTE_LOG_CAP];
+        row->frame = (uint32_t)s_frame_count;
+        row->buttons = (uint32_t)current;
+        for (uint32_t w = 0; w < s_input_route_watch_count; w++)
+            row->words[w] = psx_read_word(s_input_route_watch[w]);
+        s_input_route_ticks++;
+    }
+    return current;
+}
+
 static int input_route_next(unsigned port)
 {
     if (port == s_input_route_port && s_input_route_active && s_input_route_index < s_input_route_count &&
         !s_input_route_wait_load && s_frame_count >= s_input_route_start_frame) {
+        if (s_input_route_tick_addr) return input_route_tick();
         int current = (int)s_input_route[s_input_route_index].buttons;
-        if (s_input_route_remaining > 0 && --s_input_route_remaining == 0) {
-            s_input_route_index++;
-            if (s_input_route_index < s_input_route_count) {
-                s_input_route_remaining =
-                    s_input_route[s_input_route_index].frames;
-            } else {
-                s_input_route_active = 0;
-            }
-        }
+        input_route_consume();
         return current;
     }
     return -1;

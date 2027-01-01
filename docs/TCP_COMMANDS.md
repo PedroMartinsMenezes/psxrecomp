@@ -136,6 +136,8 @@ Columns: **N** = native, **D** = DuckStation oracle.
 | `gp1_dump` | ✓ |   | optional `frame_lo`, `frame_hi`, `count`, `newest` | Dump the dedicated ALWAYS-ON GP1 (0x1F801814 display control) ring — 512K entries ≈ 15 min of gameplay (Tomba writes ~10 GP1/frame), survives the general MMIO ring's eviction. Frame filter is server-side over the full ring. Each entry: val + func/pc/cpu_pc/ra/sp/a0/a1/sr/epc/frame |
 | `gcp_ring` | ✓ |   | `frame_lo`, `frame_hi`, then `path` or `key` + `top` | Always-on guest-cycle profile ring (512K samples, one every `period` = 4096 guest cycles by default, `PSX_GCP_PERIOD`; about 63 guest seconds). Each sample: cycle, frame, `weight` (sample periods crossed, so idle-skipped waits stay credited to the waiting code), backend `phase`, exception flag, last block leader (`block`, debug-tools builds), last function entered (`fn`), guest `$ra`, native shard in progress, static-dispatch stamp. No args: ring stats. `path`: write the window as CSV. `key` = `fn`/`block`/`ra`/`native`/`disp`: top `top` keys by guest-cycle share in the window |
 | `input_route_start` | ? |   | optional `at_frame`, `port`, `after_load` | Start queued segments (`buttons`, `frames`). `port` selects guest pad 1 (default) or 2; only that pad consumes segments, once per vblank. `at_frame` defers to the host debug vblank count, which does not restore with a savestate. `after_load: 1` instead waits for the next successful native load, then starts from that guest boundary; it cannot combine with a positive `at_frame`. Start/status report `waiting_for_load`. A failed load leaves the route waiting; stop or clear to cancel it. One route runs at a time. This overrides guest input, not authoritative netplay host input. Clearing the selected port (or both) stops it; clearing the other port preserves it. |
+| `input_route_start` (tick unit) | ? |   | `tick_addr`, optional `key_addr`, `sync_addr`, `watch` | With `tick_addr` (a word in main RAM) a segment lasts `frames` changes of that guest counter instead of vblanks, so a route follows the game's own loop whatever its loading times are. `key_addr` lists up to 4 words (scene id, last file loaded); their fold is `key = key * 31 + word`. A segment appended with `key` starts when the fold becomes that value: early, the rest of the previous wait is skipped; late, the pad is neutral until then. `sync_addr` with `sync` on the segment **writes guest RAM** at that moment (for example a random seed that advances during waits). `watch` lists up to 8 words logged per tick. |
+| `input_route_log` | ✓ |   | optional `from`, `count` (1..1024) | One row per tick of a tick-unit route: `[frame, buttons, watched words...]`. The ring holds 16384 rows; asking for overwritten rows is an error. |
 | `batch_sites` | ✓ |   | — | Always-on OpenGL batch-flush attribution: cumulative flushes of non-empty batches by caller source line in `gpu_gl_renderer.c`, as `tex` and `flat` arrays of `[line, count]`. Diff two reads to attribute a window (every flush call site is covered by the `flush_*_batch()` macros) |
 | `pc_break` |   | ✓² | `addr` | DS execute breakpoint, state captured on hit (via `pc_hit_last`) |
 | `pc_unbreak` |   | ✓² | `addr` | Remove an execute breakpoint |
@@ -515,9 +517,9 @@ between Play and TCP availability.
 
 ## Complete command index (generated)
 
-**400 commands registered** — 387 on the native server (`runtime/src/debug_server.c`), 61 on the Beetle server (`runtime/src/beetle_debug_server.c`).
+**401 commands registered** — 388 on the native server (`runtime/src/debug_server.c`), 61 on the Beetle server (`runtime/src/beetle_debug_server.c`).
 
-87 of 400 have prose above; **313 are index-only**. An index-only command still works — it just has no description here yet. Send it `{"cmd":"<name>"}` and read the reply, or find its `handle_*` function in the server source.
+88 of 401 have prose above; **313 are index-only**. An index-only command still works — it just has no description here yet. Send it `{"cmd":"<name>"}` and read the reply, or find its `handle_*` function in the server source.
 
 Regenerate with `python tools/gen_tcp_commands.py`; `--check` fails if this block has drifted from the code.
 
@@ -701,6 +703,7 @@ Regenerate with `python tools/gen_tcp_commands.py`; `--check` fails if this bloc
 | `imask_trace` | ✓ |  |  |
 | `input_route_append` | ✓ |  |  |
 | `input_route_clear` | ✓ |  |  |
+| `input_route_log` | ✓ |  | ✓ |
 | `input_route_start` | ✓ |  | ✓ |
 | `input_route_status` | ✓ |  |  |
 | `input_route_stop` | ✓ |  |  |
